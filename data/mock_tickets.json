@@ -1,0 +1,46 @@
+[
+  {
+    "ticket_id": "TKT-2026-5ED86F",
+    "employee_id": "E101",
+    "category": "IT",
+    "priority": "P2",
+    "subject": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "description": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "status": "OPEN",
+    "created_at": "2026-12-17T05:33:10.999912+00:00",
+    "source": "mock_create_ticket_tool"
+  },
+  {
+    "ticket_id": "TKT-2026-06FFF6",
+    "employee_id": "E101",
+    "category": "IT",
+    "priority": "P2",
+    "subject": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "description": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "status": "OPEN",
+    "created_at": "2026-12-17T05:38:23.913344+00:00",
+    "source": "mock_create_ticket_tool"
+  },
+  {
+    "ticket_id": "TKT-2026-427730",
+    "employee_id": "E101",
+    "category": "IT",
+    "priority": "P2",
+    "subject": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "description": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "status": "OPEN",
+    "created_at": "2026-12-17T05:46:59.584970+00:00",
+    "source": "mock_create_ticket_tool"
+  },
+  {
+    "ticket_id": "TKT-2026-67A535",
+    "employee_id": "E101",
+    "category": "IT",
+    "priority": "P2",
+    "subject": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "description": "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+    "status": "OPEN",
+    "created_at": "2026-12-17T05:48:55.173741+00:00",
+    "source": "mock_create_ticket_tool"
+  }
+]

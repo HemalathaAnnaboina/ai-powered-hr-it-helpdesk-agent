@@ -1,0 +1,186 @@
+"""Google Gemini LLM wrapper with strict RAG/tool grounding and offline fallback."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from functools import lru_cache
+from typing import Any
+
+from app.config import get_settings
+from app.schemas import Citation
+
+logger = logging.getLogger(__name__)
+
+
+class HelpdeskLLM:
+    """Wrapper over Google Gemini API (`google-genai`) with grounded local fallback."""
+
+    def __init__(self) -> None:
+        self.settings = get_settings()
+        self.model_name = self.settings.gemini_model
+        self._client = None
+        self.provider_mode = "local-extractive-fallback"
+
+        api_key = (self.settings.gemini_api_key or "").strip()
+        if api_key:
+            try:
+                from google import genai
+
+                self._client = genai.Client(api_key=api_key)
+                self.provider_mode = f"gemini:{self.model_name}"
+                logger.info("Initialized Google Gemini client (%s).", self.model_name)
+            except Exception as exc:
+                logger.warning("Failed to initialize Gemini client (%s). Using offline fallback.", exc)
+                self._client = None
+                self.provider_mode = "local-extractive-fallback"
+        else:
+            logger.info("GEMINI_API_KEY not configured. Using grounded local extractive fallback.")
+
+    def generate_rag_answer(self, question: str, citations: list[Citation]) -> tuple[str, str]:
+        """Generate a policy-grounded answer from retrieved citations.
+
+        Returns (answer_text, llm_mode_used).
+        """
+        if not citations:
+            return (
+                "I could not find any verified HR or IT policy document covering that topic. "
+                "Please rephrase your question or open a support ticket so an HR/IT specialist can assist.",
+                self.provider_mode,
+            )
+
+        if self._client is not None:
+            context_blocks = []
+            for idx, c in enumerate(citations, start=1):
+                context_blocks.append(
+                    f"[Source {idx}] Document: {c.document} | Section: {c.section}\n{c.snippet}"
+                )
+            prompt = (
+                "You are an enterprise HR and IT Helpdesk assistant for Acme Tech Corp.\n"
+                "Answer the user's question strictly and exclusively using the policy sources below.\n"
+                "Rules:\n"
+                "1. Never invent rules, numbers, or exceptions not explicitly stated in the sources.\n"
+                "2. Always include explicit citations naming the Document and Section (e.g., [Source: HR Leave and Attendance Policy, Section: 2. Annual Paid Leave]).\n"
+                "3. Keep the answer concise, accurate, and professional.\n\n"
+                f"Policy Sources:\n{chr(10).join(context_blocks)}\n\n"
+                f"User Question: {question}\n"
+            )
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                )
+                text = (response.text or "").strip()
+                if text:
+                    return text, f"gemini:{self.model_name}"
+            except Exception as exc:
+                logger.warning("Gemini API call failed (%s); falling back to local synthesizer.", exc)
+
+        # Deterministic grounded extractive fallback (zero hallucination)
+        return self._local_rag_synthesis(question, citations), "local-extractive-fallback"
+
+    @staticmethod
+    def _local_rag_synthesis(question: str, citations: list[Citation]) -> str:
+        """Synthesize a clean grounded answer directly from top retrieved policy excerpts."""
+        q_tokens = set(re.findall(r"[a-z0-9]{3,}", question.lower()))
+        top = citations[0]
+        scored_lines: list[tuple[int, str]] = []
+
+        for cit in citations[:2]:
+            for line in cit.snippet.splitlines():
+                clean_line = line.strip().lstrip("- ").strip()
+                if not clean_line:
+                    continue
+                l_tokens = set(re.findall(r"[a-z0-9]{3,}", clean_line.lower()))
+                overlap = len(q_tokens.intersection(l_tokens))
+                scored_lines.append((overlap, f"{clean_line} *(Source: {cit.document}, Section: {cit.section})*"))
+
+        scored_lines.sort(key=lambda item: item[0], reverse=True)
+        selected = [line for score, line in scored_lines if score > 0][:3]
+        if not selected:
+            first_lines = [ln.strip().lstrip("- ").strip() for ln in top.snippet.splitlines() if ln.strip()][:2]
+            selected = [
+                f"{ln} *(Source: {top.document}, Section: {top.section})*"
+                for ln in first_lines
+            ]
+
+        body = "\n".join(f"- {item}" for item in selected)
+        return f"Based on company policy:\n{body}"
+
+    def generate_db_answer(self, question: str, db_payload: dict[str, Any]) -> tuple[str, str]:
+        """Format verified MCP database tool output into a concise natural-language reply."""
+        if self._client is not None:
+            prompt = (
+                "You are an enterprise HR and IT Helpdesk assistant.\n"
+                "Answer the user's question accurately using ONLY the verified employee database record below.\n"
+                "Do not expose email addresses, phone numbers, or unrelated private data unless directly needed; "
+                "prioritize the requested HR/IT figures clearly.\n\n"
+                f"Verified Database Payload:\n{json.dumps(db_payload, indent=2, default=str)}\n\n"
+                f"User Question: {question}\n"
+            )
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                )
+                text = (response.text or "").strip()
+                if text:
+                    return text, f"gemini:{self.model_name}"
+            except Exception as exc:
+                logger.warning("Gemini API call failed (%s); falling back to local DB formatter.", exc)
+
+        return self._local_db_synthesis(question, db_payload), "local-extractive-fallback"
+
+    @staticmethod
+    def _local_db_synthesis(question: str, payload: dict[str, Any]) -> str:
+        """Deterministically format verified database fields into clear English."""
+        q_lower = question.lower()
+        emp_id = payload.get("employee_id", "Unknown")
+        name = payload.get("full_name", "Employee")
+
+        if "annual_leave_remaining" in payload and any(
+            kw in q_lower for kw in ("leave", "vacation", "pto", "sick", "days")
+        ):
+            return (
+                f"Employee **{emp_id} ({name})** currently has **{payload['annual_leave_remaining']} annual leave days** "
+                f"remaining (out of {payload['annual_leave_total']} total, with {payload['annual_leave_used']} used) "
+                f"and **{payload['sick_leave_remaining']} sick leave days** remaining."
+            )
+
+        if "assets" in payload:
+            assets = payload["assets"]
+            if not assets:
+                return f"No IT assets are currently assigned to employee **{emp_id}**."
+            lines = [
+                f"- **{a['asset_id']}**: {a['model_name']} ({a['device_type']}), "
+                f"VPN status: `{a['vpn_status']}`, Warranty until {a['warranty_expiry']}"
+                for a in assets
+            ]
+            return f"IT assets assigned to **{emp_id}**:\n" + "\n".join(lines)
+
+        if "tickets" in payload:
+            tickets = payload["tickets"]
+            if not tickets:
+                return f"No helpdesk tickets found for employee **{emp_id}**."
+            lines = [
+                f"- **{t['ticket_id']}** [{t['category']} | {t['priority']} | {t['status']}]: {t['subject']}"
+                for t in tickets
+            ]
+            return f"Helpdesk tickets for **{emp_id}**:\n" + "\n".join(lines)
+
+        # General employee profile summary (excluding sensitive contact PII)
+        return (
+            f"Employee **{emp_id} ({name})** is in the **{payload.get('department')}** department "
+            f"as **{payload.get('role_title')}** (Manager: {payload.get('manager_name')}, "
+            f"Location: {payload.get('work_location')}). "
+            f"Remaining leave: **{payload.get('annual_leave_remaining')}** annual days and "
+            f"**{payload.get('sick_leave_remaining')}** sick days; WFH days used this week: "
+            f"**{payload.get('wfh_days_used_this_week')}**."
+        )
+
+
+@lru_cache(maxsize=1)
+def get_llm_client() -> HelpdeskLLM:
+    """Return cached singleton HelpdeskLLM."""
+    return HelpdeskLLM()

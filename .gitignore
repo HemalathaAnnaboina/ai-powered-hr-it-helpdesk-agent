@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Local Data & Databases
+data/chroma_db/
+data/helpdesk_fallback.db
+data/sample_audio/*.wav
+*.db
+*.sqlite3
+
+# Logs & Cache
+.pytest_cache/
+.ruff_cache/
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

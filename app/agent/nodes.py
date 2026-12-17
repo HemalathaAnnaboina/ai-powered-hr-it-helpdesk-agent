@@ -1,0 +1,344 @@
+"""LangGraph nodes implementing security guardrails, routing, RAG, MCP DB access, and redaction."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from app.agent.state import AgentState
+from app.guardrails.input_guard import check_input_security
+from app.guardrails.output_guard import redact_pii, validate_tool_output
+from app.llm.gemini_client import get_llm_client
+from app.mcp_server.client import call_mcp_tool_sync
+from app.mcp_server.db import validate_employee_id
+from app.rag.retriever import get_policy_retriever
+from app.schemas import SecurityCheckResult
+
+EMPLOYEE_ID_MENTION_RE = re.compile(r"\b(E\d{3,6})\b", re.IGNORECASE)
+
+PERSONAL_DB_CUES = (
+    "do i have",
+    "i have left",
+    "my leave",
+    "my remaining leave",
+    "my pto",
+    "my sick",
+    "my vacation",
+    "my profile",
+    "my department",
+    "my manager",
+    "my laptop",
+    "my asset",
+    "my device",
+    "my vpn",
+    "my warranty",
+    "my tickets",
+    "my ticket",
+    "my wfh",
+)
+
+TICKET_INTENT_CUES = (
+    "create a ticket",
+    "open a ticket",
+    "submit a ticket",
+    "file a ticket",
+    "log a ticket",
+    "create ticket",
+    "open ticket",
+    "escalate this",
+    "report an issue",
+)
+
+
+def input_guard_node(state: AgentState) -> AgentState:
+    """Apply prompt injection, SQL injection, and domain relevance guardrails."""
+    question = state.get("question", "")
+    sec = check_input_security(question)
+    if not sec.allowed:
+        if sec.category == "out_of_domain":
+            msg = (
+                "Security / Scope Notice: I can only answer questions related to Acme Tech Corp "
+                "HR policies, IT support, and authorized employee helpdesk records. "
+                f"({sec.reason})"
+            )
+            return {
+                "security": sec,
+                "route": "out_of_domain",
+                "draft_answer": msg,
+                "citations": [],
+            }
+        msg = (
+            "Security Guardrail Blocked Request: Your message triggered a security policy check "
+            f"[{sec.category}]. {sec.reason}"
+        )
+        return {
+            "security": sec,
+            "route": "blocked",
+            "draft_answer": msg,
+            "citations": [],
+        }
+
+    return {"security": sec}
+
+
+def router_node(state: AgentState) -> AgentState:
+    """Classify the safe user question into ticket, database (MCP), or policy RAG."""
+    question = state["question"]
+    q_lower = question.lower()
+
+    mention_match = EMPLOYEE_ID_MENTION_RE.search(question)
+    mentioned_id = mention_match.group(1).upper() if mention_match else None
+
+    if any(cue in q_lower for cue in TICKET_INTENT_CUES):
+        return {"route": "ticket", "mentioned_employee_id": mentioned_id}
+
+    # Route to database if an employee ID is referenced or personal record cues match
+    if mentioned_id or any(cue in q_lower for cue in PERSONAL_DB_CUES):
+        # Distinguish "What is the annual leave policy?" (RAG) vs "How many leave days does E102 / do I have left?" (DB)
+        if not mentioned_id and "policy" in q_lower and "my " not in q_lower:
+            return {"route": "rag", "mentioned_employee_id": None}
+        return {"route": "database", "mentioned_employee_id": mentioned_id}
+
+    return {"route": "rag", "mentioned_employee_id": None}
+
+
+def rag_node(state: AgentState) -> AgentState:
+    """Retrieve policy chunks from ChromaDB and synthesize a cited answer."""
+    question = state["question"]
+    retriever = get_policy_retriever()
+    llm = get_llm_client()
+
+    citations = retriever.retrieve(question)
+    if not citations:
+        return {
+            "route": "no_source",
+            "citations": [],
+            "draft_answer": (
+                "I could not find any verified HR or IT policy document in our knowledge base "
+                "that covers your question. I cannot invent policy details without an authoritative source. "
+                "Would you like me to create an HR/IT support ticket for specialist assistance?"
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
+    answer, llm_mode = llm.generate_rag_answer(question, citations)
+    return {
+        "route": "rag",
+        "citations": citations,
+        "draft_answer": answer,
+        "llm_mode": llm_mode,
+    }
+
+
+def _select_mcp_tool(question: str) -> str:
+    """Select the safest minimal-privilege read-only MCP tool for the query."""
+    q = question.lower()
+    if any(k in q for k in ("laptop", "asset", "device", "hardware", "macbook", "thinkpad", "warranty", "vpn status")):
+        return "get_employee_it_assets"
+    if any(k in q for k in ("ticket", "tickets", "issue status")):
+        return "get_employee_tickets"
+    if any(k in q for k in ("leave", "vacation", "pto", "sick", "days left", "balance")):
+        return "get_leave_balance"
+    return "get_employee_profile"
+
+
+def database_node(state: AgentState) -> AgentState:
+    """Enforce employee auth, invoke PostgreSQL MCP tool, and validate output."""
+    question = state["question"]
+    raw_requester = (state.get("employee_id") or "").strip()
+    mentioned = state.get("mentioned_employee_id")
+    llm = get_llm_client()
+
+    if not raw_requester:
+        return {
+            "route": "auth_required",
+            "citations": [],
+            "draft_answer": (
+                "Employee identification is required before accessing employee database records. "
+                "Please enter your Employee ID (for example, E102) in the Employee ID field and try again."
+            ),
+            "security": SecurityCheckResult(
+                allowed=False,
+                category="unauthorized_access",
+                reason="Missing requester employee_id for database query.",
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
+    try:
+        requester_id = validate_employee_id(raw_requester)
+    except ValueError as exc:
+        return {
+            "route": "blocked",
+            "citations": [],
+            "draft_answer": f"Authentication Error: {exc}",
+            "security": SecurityCheckResult(
+                allowed=False,
+                category="unauthorized_access",
+                reason=str(exc),
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
+    target_id = mentioned or requester_id
+    tool_name = _select_mcp_tool(question)
+
+    payload: dict[str, Any] = call_mcp_tool_sync(
+        tool_name,
+        {
+            "target_employee_id": target_id,
+            "requester_employee_id": requester_id,
+        },
+    )
+
+    if payload.get("authorized") is False:
+        return {
+            "route": "blocked",
+            "mcp_tool_name": tool_name,
+            "tool_output": payload,
+            "citations": [],
+            "draft_answer": (
+                f"Authorization Denied: {payload.get('error', 'You may only access your own employee records.')}"
+            ),
+            "security": SecurityCheckResult(
+                allowed=False,
+                category="unauthorized_access",
+                reason=str(payload.get("error", "Cross-employee access denied.")),
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
+    validation = validate_tool_output(payload, requester_employee_id=requester_id)
+    if not validation.allowed:
+        return {
+            "route": "blocked",
+            "mcp_tool_name": tool_name,
+            "citations": [],
+            "draft_answer": f"Output Validation Blocked Response: {validation.reason}",
+            "security": validation,
+            "llm_mode": llm.provider_mode,
+        }
+
+    if payload.get("found") is False:
+        return {
+            "route": "database",
+            "mcp_tool_name": tool_name,
+            "tool_output": payload,
+            "citations": [],
+            "draft_answer": payload.get("error", f"No employee record found for {target_id}."),
+            "db_backend": payload.get("db_backend"),
+            "llm_mode": llm.provider_mode,
+        }
+
+    answer, llm_mode = llm.generate_db_answer(question, payload)
+    return {
+        "route": "database",
+        "mcp_tool_name": tool_name,
+        "tool_output": payload,
+        "citations": [],
+        "draft_answer": answer,
+        "db_backend": payload.get("db_backend"),
+        "llm_mode": llm_mode,
+    }
+
+
+def ticket_node(state: AgentState) -> AgentState:
+    """Create a mock helpdesk ticket via MCP create_ticket tool for unresolved issues."""
+    question = state["question"]
+    raw_requester = (state.get("employee_id") or "").strip()
+    llm = get_llm_client()
+
+    if not raw_requester:
+        return {
+            "route": "auth_required",
+            "citations": [],
+            "draft_answer": (
+                "Employee identification is required to create a helpdesk ticket. "
+                "Please provide your Employee ID (for example, E101) and submit again."
+            ),
+            "security": SecurityCheckResult(
+                allowed=False,
+                category="unauthorized_access",
+                reason="Missing requester employee_id for ticket creation.",
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
+    try:
+        requester_id = validate_employee_id(raw_requester)
+    except ValueError as exc:
+        return {
+            "route": "blocked",
+            "citations": [],
+            "draft_answer": f"Authentication Error: {exc}",
+            "security": SecurityCheckResult(
+                allowed=False,
+                category="unauthorized_access",
+                reason=str(exc),
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
+    q_lower = question.lower()
+    category = "HR" if any(w in q_lower for w in ("leave", "payroll", "reimbursement", "hr", "wfh")) else "IT"
+    priority = "P1" if any(w in q_lower for w in ("urgent", "locked out", "stolen", "lost", "outage")) else "P2"
+
+    payload = call_mcp_tool_sync(
+        "create_ticket",
+        {
+            "employee_id": requester_id,
+            "category": category,
+            "priority": priority,
+            "subject": question[:120],
+            "description": question,
+        },
+    )
+
+    if not payload.get("created"):
+        return {
+            "route": "blocked",
+            "mcp_tool_name": "create_ticket",
+            "draft_answer": f"Could not create ticket: {payload.get('error', 'Unknown error')}",
+            "llm_mode": llm.provider_mode,
+        }
+
+    ticket = payload["ticket"]
+    validation = validate_tool_output(ticket, requester_employee_id=requester_id)
+    if not validation.allowed:
+        return {
+            "route": "blocked",
+            "mcp_tool_name": "create_ticket",
+            "security": validation,
+            "draft_answer": f"Output validation rejected ticket payload: {validation.reason}",
+            "llm_mode": llm.provider_mode,
+        }
+
+    return {
+        "route": "ticket",
+        "mcp_tool_name": "create_ticket",
+        "ticket_created": ticket,
+        "citations": [],
+        "draft_answer": (
+            f"Support ticket **{ticket['ticket_id']}** has been created for employee **{requester_id}** "
+            f"(Category: **{ticket['category']}**, Priority: **{ticket['priority']}**, Status: **{ticket['status']}**). "
+            "An HR/IT specialist will follow up per SLA guidelines."
+        ),
+        "llm_mode": llm.provider_mode,
+    }
+
+
+def validate_and_redact_node(state: AgentState) -> AgentState:
+    """Apply final PII detection and redaction to all outgoing responses."""
+    draft = state.get("draft_answer", "")
+    redacted, applied = redact_pii(draft)
+    sec = state.get("security") or SecurityCheckResult(allowed=True, category="safe")
+    updated_sec = SecurityCheckResult(
+        allowed=sec.allowed,
+        category=sec.category,
+        reason=sec.reason,
+        redactions_applied=applied,
+    )
+    return {
+        "final_answer": redacted,
+        "security": updated_sec,
+    }
