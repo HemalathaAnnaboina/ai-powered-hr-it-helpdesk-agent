@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 
 from app.agent.graph import run_helpdesk_agent
 from app.mcp_server import db as db_module
+from app.mcp_server import server as mcp_server
 from app.mcp_server.client import call_mcp_tool_sync, list_mcp_tools
 from app.mcp_server.db import (
     _open_sqlite_readonly,
@@ -224,3 +226,229 @@ def test_corrupted_ticket_json_not_overwritten(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="invalid structure"):
         create_mock_ticket_record("E101", "IT", "P2", "VPN broken", "Cannot connect to VPN")
     assert corrupted_file.read_text(encoding="utf-8") == wrong_shape
+
+
+@pytest.mark.parametrize(
+    "tool_fn",
+    [
+        mcp_server.get_leave_balance,
+        mcp_server.get_employee_profile,
+        mcp_server.get_employee_it_assets,
+        mcp_server.get_employee_tickets,
+    ],
+)
+def test_all_mcp_employee_tools_block_cross_employee_access(tool_fn):
+    payload = json.loads(tool_fn(target_employee_id="E102", requester_employee_id="E101"))
+    assert payload["authorized"] is False
+    assert "not authorized" in payload["error"].lower()
+
+
+@pytest.mark.parametrize(
+    "sqli_payload",
+    [
+        "E102' OR '1'='1",
+        "E102; DROP TABLE employees; --",
+        "E102 UNION SELECT * FROM employees",
+        "' OR 1=1 --",
+    ],
+)
+def test_mcp_tools_and_client_reject_sql_injection_inputs(sqli_payload):
+    client_resp = call_mcp_tool_sync(
+        "get_leave_balance",
+        {"target_employee_id": sqli_payload, "requester_employee_id": "E102"},
+    )
+    assert client_resp.get("authorized") is False
+
+    server_resp = json.loads(
+        mcp_server.get_leave_balance(target_employee_id=sqli_payload, requester_employee_id="E102")
+    )
+    assert server_resp.get("authorized") is False
+    assert "invalid" in server_resp.get("error", "").lower()
+
+
+def test_mcp_client_rejects_malformed_oversized_and_unexpected_inputs():
+    # Unknown tool name
+    unknown = call_mcp_tool_sync("drop_all_tables", {"target_employee_id": "E102", "requester_employee_id": "E102"})
+    assert unknown.get("authorized") is False
+
+    # Non-dict arguments
+    bad_args = call_mcp_tool_sync("get_leave_balance", "E102")  # type: ignore[arg-type]
+    assert bad_args.get("authorized") is False
+
+    # Unexpected extra field (authorization bypass attempt like role='admin')
+    extra_field = call_mcp_tool_sync(
+        "get_leave_balance",
+        {"target_employee_id": "E102", "requester_employee_id": "E101", "role": "admin"},
+    )
+    assert extra_field.get("authorized") is False
+    assert "extra" in extra_field.get("error", "").lower() or "permitted" in extra_field.get("error", "").lower()
+
+    # Wrong types & oversized IDs
+    wrong_type = call_mcp_tool_sync(
+        "get_leave_balance",
+        {"target_employee_id": 102, "requester_employee_id": "E102"},
+    )
+    assert wrong_type.get("authorized") is False
+
+    oversized = call_mcp_tool_sync(
+        "get_leave_balance",
+        {"target_employee_id": "E" + "1" * 500, "requester_employee_id": "E102"},
+    )
+    assert oversized.get("authorized") is False
+
+    # Server-level rejection of malformed types and oversized inputs directly
+    srv_bad_type = json.loads(mcp_server.get_employee_profile(102, "E102"))  # type: ignore[arg-type]
+    assert srv_bad_type["authorized"] is False
+    srv_oversized = json.loads(mcp_server.get_employee_profile("E" + "1" * 500, "E102"))
+    assert srv_oversized["authorized"] is False
+
+
+def test_mcp_prevents_pii_and_credential_leakage(monkeypatch):
+    def _leaky_query(*args, **kwargs):
+        return (
+            [
+                {
+                    "employee_id": "E102",
+                    "full_name": "Maya Lin maya.lin@acmetech.example +1-415-555-0102",
+                    "email": "maya.lin@acmetech.example",
+                    "phone": "+1-415-555-0102",
+                    "ssn": "123-45-6789",
+                    "salary": 210000,
+                    "password_hash": "pbkdf2$secret",
+                    "department": "Product Design",
+                    "role_title": "Staff Designer",
+                    "manager_name": "David Chen",
+                    "work_location": "New York",
+                    "employment_type": "Full-Time",
+                    "annual_leave_total": 25,
+                    "annual_leave_used": 13,
+                    "annual_leave_remaining": 12,
+                    "sick_leave_remaining": 9,
+                    "wfh_days_used_this_week": 2,
+                    "hire_date": "2020-07-01",
+                }
+            ],
+            "postgresql",
+        )
+
+    monkeypatch.setattr(mcp_server, "execute_read_only_query", _leaky_query)
+    payload = json.loads(mcp_server.get_employee_profile(target_employee_id="E102", requester_employee_id="E102"))
+
+    assert payload["authorized"] is True
+    for forbidden_key in ("email", "phone", "ssn", "salary", "password_hash"):
+        assert forbidden_key not in payload
+    assert "maya.lin@acmetech.example" not in payload["full_name"]
+    assert "+1-415-555-0102" not in payload["full_name"]
+    assert "[REDACTED_EMAIL]" in payload["full_name"]
+    assert "[REDACTED_PHONE]" in payload["full_name"]
+
+    # Ensure DB connection credentials and stack traces never leak on internal errors
+    def _crashing_query(*args, **kwargs):
+        raise RuntimeError("Traceback: failed connecting to postgresql://helpdesk_user:SuperSecretPass@db:5432/helpdesk_db")
+
+    monkeypatch.setattr(mcp_server, "execute_read_only_query", _crashing_query)
+    err_payload = json.loads(mcp_server.get_leave_balance(target_employee_id="E102", requester_employee_id="E102"))
+    serialized = json.dumps(err_payload)
+    assert "SuperSecretPass" not in serialized
+    assert "postgresql://" not in serialized
+    assert "Traceback" not in serialized
+    assert "internal database error" in err_payload["error"].lower()
+
+
+def test_mcp_create_ticket_validation_and_cross_employee_protection(monkeypatch, tmp_path):
+    ticket_file = tmp_path / "tickets.json"
+    fake_settings = SimpleNamespace(mock_tickets_path=str(ticket_file))
+    monkeypatch.setattr(db_module, "get_settings", lambda: fake_settings)
+
+    # Reject invalid category, priority, oversized subject/description, and unexpected fields
+    bad_cat = call_mcp_tool_sync(
+        "create_ticket",
+        {
+            "employee_id": "E101",
+            "category": "FINANCE",
+            "priority": "P2",
+            "subject": "Valid subject",
+            "description": "Valid ticket description",
+        },
+    )
+    assert bad_cat.get("created") is False
+
+    bad_prio = call_mcp_tool_sync(
+        "create_ticket",
+        {
+            "employee_id": "E101",
+            "category": "IT",
+            "priority": "P9",
+            "subject": "Valid subject",
+            "description": "Valid ticket description",
+        },
+    )
+    assert bad_prio.get("created") is False
+
+    short_subj = call_mcp_tool_sync(
+        "create_ticket",
+        {
+            "employee_id": "E101",
+            "category": "IT",
+            "priority": "P2",
+            "subject": "ab",
+            "description": "Valid ticket description",
+        },
+    )
+    assert short_subj.get("created") is False
+
+    oversized_desc = call_mcp_tool_sync(
+        "create_ticket",
+        {
+            "employee_id": "E101",
+            "category": "IT",
+            "priority": "P2",
+            "subject": "Valid subject",
+            "description": "x" * 2500,
+        },
+    )
+    assert oversized_desc.get("created") is False
+
+    extra_field = call_mcp_tool_sync(
+        "create_ticket",
+        {
+            "employee_id": "E101",
+            "category": "IT",
+            "priority": "P2",
+            "subject": "Valid subject",
+            "description": "Valid ticket description",
+            "status": "CLOSED",
+        },
+    )
+    assert extra_field.get("created") is False
+
+    # Cross-employee ticket creation blocked
+    cross_emp = json.loads(
+        mcp_server.create_ticket(
+            employee_id="E102",
+            category="IT",
+            priority="P2",
+            subject="Reset password",
+            description="Trying to create a ticket on E102's account",
+            requester_employee_id="E101",
+        )
+    )
+    assert cross_emp["created"] is False
+    assert cross_emp["authorized"] is False
+
+    # Valid ticket creation succeeds and redacts any PII in description
+    valid_ticket = json.loads(
+        mcp_server.create_ticket(
+            employee_id="E101",
+            category="it",
+            priority="p2",
+            subject="VPN issue for E101",
+            description="VPN drops when emailing user@personal.example",
+            requester_employee_id="E101",
+        )
+    )
+    assert valid_ticket["created"] is True
+    assert valid_ticket["ticket"]["category"] == "IT"
+    assert valid_ticket["ticket"]["priority"] == "P2"
+    assert "user@personal.example" not in valid_ticket["ticket"]["description"]
+    assert "[REDACTED_EMAIL]" in valid_ticket["ticket"]["description"]

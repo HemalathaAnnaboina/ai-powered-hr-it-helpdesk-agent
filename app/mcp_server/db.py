@@ -16,6 +16,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.config import get_settings
+from app.schemas import MCPTicketCreateInput, normalize_and_validate_employee_id
 from db.seed import seed_sqlite_fallback
 
 logger = logging.getLogger(__name__)
@@ -25,19 +26,17 @@ FORBIDDEN_SQL_RE = re.compile(
     r"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|exec|execute|copy|pg_sleep|information_schema)\b",
     re.IGNORECASE,
 )
+_DB_URI_SECRET_RE = re.compile(r"postgresql(?:\+\w+)?://[^\s\"']+")
+
+
+def _sanitize_error_message(message: str) -> str:
+    """Strip connection URIs/credentials from error text before propagating."""
+    return _DB_URI_SECRET_RE.sub("[REDACTED_DB_URI]", message)
 
 
 def validate_employee_id(employee_id: str | None) -> str:
     """Normalize and validate an employee ID like E102 using full-match validation."""
-    if not isinstance(employee_id, str):
-        raise ValueError(f"Invalid employee ID format: '{employee_id}'. Expected format like E102.")
-    if any(ch in employee_id for ch in ("\n", "\r", "\x00")):
-        raise ValueError("Invalid employee ID format: control characters are not permitted.")
-
-    cleaned = employee_id.strip().upper()
-    if not EMPLOYEE_ID_RE.fullmatch(cleaned):
-        raise ValueError(f"Invalid employee ID format: '{employee_id}'. Expected format like E102.")
-    return cleaned
+    return normalize_and_validate_employee_id(employee_id)
 
 
 def assert_read_only_sql(query: str) -> None:
@@ -121,9 +120,11 @@ def execute_read_only_query(pg_sql: str, sqlite_sql: str, params: tuple[Any, ...
         conn = _connect_postgres(settings.database_url, row_factory=dict_row)
     except (psycopg.OperationalError, OSError) as exc:
         if not settings.allow_sqlite_fallback:
-            raise RuntimeError(f"PostgreSQL connection failed and fallback disabled: {exc}") from exc
+            raise RuntimeError(
+                f"PostgreSQL connection failed and fallback disabled: {_sanitize_error_message(str(exc))}"
+            ) from exc
 
-        logger.warning("PostgreSQL unreachable (%s); using read-only SQLite fallback.", exc)
+        logger.warning("PostgreSQL unreachable (%s); using read-only SQLite fallback.", _sanitize_error_message(str(exc)))
         rows = _execute_sqlite_readonly(Path(settings.sqlite_fallback_path), sqlite_sql, params)
         return rows, "sqlite-fallback"
 
@@ -167,8 +168,14 @@ def create_mock_ticket_record(
     subject: str,
     description: str,
 ) -> dict[str, Any]:
-    """Persist a mock helpdesk ticket to JSON store (keeps SQL layer strictly read-only)."""
-    emp_id = validate_employee_id(employee_id)
+    """Persist a validated mock helpdesk ticket to JSON store (keeps SQL layer strictly read-only)."""
+    validated = MCPTicketCreateInput(
+        employee_id=employee_id,
+        category=category,
+        priority=priority,
+        subject=subject,
+        description=description,
+    )
     settings = get_settings()
     tickets_path = Path(settings.mock_tickets_path)
     tickets_path.parent.mkdir(parents=True, exist_ok=True)
@@ -177,11 +184,11 @@ def create_mock_ticket_record(
 
     ticket = {
         "ticket_id": f"TKT-2026-{uuid.uuid4().hex[:6].upper()}",
-        "employee_id": emp_id,
-        "category": category.upper() if category.upper() in {"HR", "IT"} else "IT",
-        "priority": priority.upper() if priority.upper() in {"P1", "P2", "P3"} else "P3",
-        "subject": subject.strip()[:200],
-        "description": description.strip()[:2000],
+        "employee_id": validated.employee_id,
+        "category": validated.category,
+        "priority": validated.priority,
+        "subject": validated.subject,
+        "description": validated.description,
         "status": "OPEN",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "source": "mock_create_ticket_tool",
