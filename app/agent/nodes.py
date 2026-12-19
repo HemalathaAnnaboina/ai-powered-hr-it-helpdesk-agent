@@ -11,7 +11,7 @@ from app.guardrails.output_guard import redact_pii, validate_tool_output
 from app.llm.gemini_client import get_llm_client
 from app.mcp_server.client import call_mcp_tool_sync
 from app.mcp_server.db import validate_employee_id
-from app.rag.retriever import get_policy_retriever
+from app.rag.retriever import get_policy_retriever, is_ambiguous_query
 from app.schemas import SecurityCheckResult
 
 EMPLOYEE_ID_MENTION_RE = re.compile(r"\b(E\d{3,6})\b", re.IGNORECASE)
@@ -108,10 +108,24 @@ def rag_node(state: AgentState) -> AgentState:
     retriever = get_policy_retriever()
     llm = get_llm_client()
 
+    if is_ambiguous_query(question):
+        return {
+            "route": "no_source",
+            "rag_status": "ambiguous",
+            "citations": [],
+            "draft_answer": (
+                "Your question is too general to match a specific company policy. "
+                "Please specify the HR or IT topic you need help with (for example: annual leave, "
+                "work-from-home rules, expense reimbursement, VPN/IT hardware, or password/MFA policy)."
+            ),
+            "llm_mode": llm.provider_mode,
+        }
+
     citations = retriever.retrieve(question)
     if not citations:
         return {
             "route": "no_source",
+            "rag_status": "no_source",
             "citations": [],
             "draft_answer": (
                 "I could not find any verified HR or IT policy document in our knowledge base "
@@ -122,8 +136,18 @@ def rag_node(state: AgentState) -> AgentState:
         }
 
     answer, llm_mode = llm.generate_rag_answer(question, citations)
+    if "could not find" in answer.lower() or "insufficient" in answer.lower():
+        return {
+            "route": "no_source",
+            "rag_status": "insufficient_context",
+            "citations": [],
+            "draft_answer": answer,
+            "llm_mode": llm_mode,
+        }
+
     return {
         "route": "rag",
+        "rag_status": "grounded",
         "citations": citations,
         "draft_answer": answer,
         "llm_mode": llm_mode,

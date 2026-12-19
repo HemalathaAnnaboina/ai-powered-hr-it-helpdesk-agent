@@ -25,6 +25,7 @@ class AgentState(TypedDict, total=False):
     mcp_tool_name: str | None
     tool_output: dict[str, Any] | None
     citations: list[Citation]
+    rag_status: str | None
     draft_answer: str
     final_answer: str
     security: SecurityCheckResult

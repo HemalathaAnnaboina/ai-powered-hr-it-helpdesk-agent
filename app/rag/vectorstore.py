@@ -34,6 +34,13 @@ class SentenceTransformerEmbeddingFn(EmbeddingFunction[Documents]):
     def name() -> str:
         return "sentence_transformer_custom"
 
+    def get_config(self) -> dict[str, Any]:
+        return {"model_name": self.model_name}
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "SentenceTransformerEmbeddingFn":
+        return SentenceTransformerEmbeddingFn(model_name=config["model_name"])
+
     def __call__(self, input: Documents) -> Embeddings:
         vectors = self._model.encode(list(input), normalize_embeddings=True)
         return [vec.tolist() for vec in vectors]
@@ -49,12 +56,18 @@ class DeterministicHashEmbeddingFn(EmbeddingFunction[Documents]):
     def name() -> str:
         return "deterministic_hash_fallback"
 
+    def get_config(self) -> dict[str, Any]:
+        return {"dim": self.dim}
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "DeterministicHashEmbeddingFn":
+        return DeterministicHashEmbeddingFn(dim=int(config.get("dim", 384)))
+
     def _embed_one(self, text: str) -> list[float]:
         vec = [0.0] * self.dim
         tokens = re.findall(r"[a-z0-9]+", text.lower())
         if not tokens:
             return vec
-        # Unigrams + bigrams for semantic-like lexical overlap
         features = list(tokens) + [f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1)]
         for feat in features:
             digest = hashlib.sha256(feat.encode("utf-8")).digest()
@@ -66,6 +79,14 @@ class DeterministicHashEmbeddingFn(EmbeddingFunction[Documents]):
 
     def __call__(self, input: Documents) -> Embeddings:
         return [self._embed_one(doc) for doc in input]
+
+
+def _corpus_fingerprint(chunks: list[PolicyChunk]) -> str:
+    """Compute a stable fingerprint of all chunk IDs and content hashes."""
+    if not chunks:
+        return "empty"
+    joined = "|".join(f"{c.chunk_id}:{c.content_hash}" for c in chunks)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
 
 
 class PolicyVectorStore:
@@ -88,6 +109,7 @@ class PolicyVectorStore:
         self.embedding_backend: str = ""
         self._embedding_fn = self._init_embedding_fn()
         self._client = chromadb.PersistentClient(path=str(self.persist_dir))
+        self._corpus_fp: str = "unknown"
         self._collection = self._get_or_create_collection()
 
     def _init_embedding_fn(self) -> EmbeddingFunction[Documents]:
@@ -105,35 +127,59 @@ class PolicyVectorStore:
             self.embedding_backend = "offline-hash-fallback"
             return DeterministicHashEmbeddingFn(dim=384)
 
-    def _get_or_create_collection(self) -> Any:
+    def _get_or_create_collection(self, corpus_fp: str | None = None) -> Any:
+        metadata: dict[str, Any] = {
+            "hnsw:space": "cosine",
+            "embedding_backend": self.embedding_backend,
+        }
+        if corpus_fp is not None:
+            metadata["corpus_fingerprint"] = corpus_fp
         return self._client.get_or_create_collection(
             name=self.collection_name,
             embedding_function=self._embedding_fn,
-            metadata={"hnsw:space": "cosine", "embedding_backend": self.embedding_backend},
+            metadata=metadata,
         )
 
+    def _reset_collection(self, corpus_fp: str) -> None:
+        try:
+            self._client.delete_collection(self.collection_name)
+        except Exception:
+            pass
+        self._collection = self._get_or_create_collection(corpus_fp=corpus_fp)
+
     def ensure_indexed(self, force_reindex: bool = False) -> int:
-        """Index policy documents if the collection is empty or `force_reindex` is True."""
-        existing_count = self._collection.count()
+        """Index policy documents if collection is empty, stale, or `force_reindex` is True."""
         chunks: list[PolicyChunk] = load_policy_chunks(self.policies_dir)
+        target_fp = _corpus_fingerprint(chunks)
+        existing_count = self._collection.count()
+        meta = self._collection.metadata or {}
 
-        if force_reindex and existing_count > 0:
-            self._client.delete_collection(self.collection_name)
-            self._collection = self._get_or_create_collection()
-            existing_count = 0
+        if (
+            not force_reindex
+            and existing_count == len(chunks)
+            and existing_count > 0
+            and meta.get("embedding_backend") == self.embedding_backend
+            and meta.get("corpus_fingerprint", target_fp) == target_fp
+        ):
+            # Upgrade legacy collection metadata without forced rebuild when compatible
+            if "corpus_fingerprint" not in meta:
+                self._collection.modify(
+                    metadata={
+                        "embedding_backend": self.embedding_backend,
+                        "corpus_fingerprint": target_fp,
+                    }
+                )
+            return existing_count
 
-        if existing_count == len(chunks) and existing_count > 0:
-            # Verify embedding dimension matches current embedding backend
-            meta = self._collection.metadata or {}
-            if meta.get("embedding_backend") == self.embedding_backend:
-                return existing_count
-            # Backend changed (e.g., fallback -> sentence-transformers); rebuild index cleanly
-            self._client.delete_collection(self.collection_name)
-            self._collection = self._get_or_create_collection()
-
-        if existing_count > 0 and existing_count != len(chunks):
-            self._client.delete_collection(self.collection_name)
-            self._collection = self._get_or_create_collection()
+        if force_reindex or existing_count > 0:
+            self._reset_collection(target_fp)
+        else:
+            self._collection.modify(
+                metadata={
+                    "embedding_backend": self.embedding_backend,
+                    "corpus_fingerprint": target_fp,
+                }
+            )
 
         if not chunks:
             return 0
@@ -145,7 +191,12 @@ class PolicyVectorStore:
                 {
                     "document": c.document,
                     "document_title": c.document_title,
+                    "document_id": c.document_id,
+                    "category": c.category,
                     "section": c.section,
+                    "section_index": c.section_index,
+                    "chunk_index": c.chunk_index,
+                    "content_hash": c.content_hash,
                 }
                 for c in chunks
             ],
@@ -159,10 +210,17 @@ class PolicyVectorStore:
 
     def query(self, query_text: str, top_k: int = 4) -> list[dict[str, Any]]:
         """Query ChromaDB and return normalized chunk matches with relevance scores."""
+        if not (query_text or "").strip():
+            return []
+
         if self._collection.count() == 0:
             self.ensure_indexed()
 
-        n_results = min(top_k, max(1, self._collection.count()))
+        total_count = self._collection.count()
+        if total_count == 0:
+            return []
+
+        n_results = min(max(1, top_k), total_count)
         raw = self._collection.query(
             query_texts=[query_text],
             n_results=n_results,
@@ -175,13 +233,15 @@ class PolicyVectorStore:
 
         results: list[dict[str, Any]] = []
         for doc, meta, dist in zip(docs, metas, dists):
-            # Chroma cosine distance is in [0, 2]; convert to [0, 1] similarity
             score = max(0.0, min(1.0, 1.0 - float(dist)))
             results.append(
                 {
                     "document": meta.get("document", "unknown"),
                     "document_title": meta.get("document_title", "Policy Document"),
+                    "document_id": meta.get("document_id", ""),
+                    "category": meta.get("category", "General"),
                     "section": meta.get("section", "General"),
+                    "content_hash": meta.get("content_hash", ""),
                     "content": doc,
                     "relevance_score": round(score, 4),
                 }
