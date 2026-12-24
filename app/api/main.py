@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.agent.graph import run_helpdesk_agent
 from app.config import get_settings
 from app.mcp_server.client import call_mcp_tool
-from app.mcp_server.db import detect_db_backend, list_mock_tickets
+from app.mcp_server.db import detect_db_backend, detect_db_status, list_mock_tickets
 from app.rag.retriever import get_policy_retriever
 from app.schemas import ChatRequest, ChatResponse, HealthResponse, TicketCreateRequest
 from app.voice.stt import is_whisper_available, transcribe_audio_bytes
@@ -59,10 +59,12 @@ def health() -> HealthResponse:
 
     retriever = get_policy_retriever()
     llm = get_llm_client()
+    db_status = detect_db_status()
     return HealthResponse(
         status="ok",
         llm_provider=llm.provider_mode,
-        db_backend=detect_db_backend(),
+        db_backend=str(db_status["backend"]),
+        db_error=db_status.get("error"),
         rag_chunks_indexed=retriever.store.count(),
         embedding_backend=retriever.store.embedding_backend,
         whisper_available=is_whisper_available(),
@@ -117,6 +119,7 @@ async def create_ticket(request: TicketCreateRequest):
         "create_ticket",
         {
             "employee_id": request.employee_id,
+            "requester_employee_id": request.employee_id,
             "category": request.category,
             "priority": request.priority,
             "subject": request.subject,
@@ -131,7 +134,10 @@ async def create_ticket(request: TicketCreateRequest):
 @app.get("/tickets")
 def get_tickets(employee_id: str | None = None):
     """List mock helpdesk tickets (optionally scoped to an employee ID)."""
-    return {"tickets": list_mock_tickets(employee_id)}
+    try:
+        return {"tickets": list_mock_tickets(employee_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/policies/reindex")

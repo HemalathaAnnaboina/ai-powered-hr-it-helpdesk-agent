@@ -68,7 +68,10 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     # Mock Tickets Store
-    mock_tickets_path: str = Field(default=str(PROJECT_ROOT / "data" / "mock_tickets.json"))
+    mock_tickets_path: str = Field(
+        default=str(PROJECT_ROOT / "data" / "mock_tickets.json"),
+        alias="MOCK_TICKETS_PATH",
+    )
 
 
 @lru_cache(maxsize=1)

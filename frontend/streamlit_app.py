@@ -18,21 +18,33 @@ st.set_page_config(
 
 st.title("🛡️ Acme Tech Corp — AI HR & IT Helpdesk Agent")
 st.caption(
-    "Powered by LangGraph · Gemini API · ChromaDB RAG · PostgreSQL MCP Server · Security Guardrails · Whisper & TTS"
+    "LangGraph · Gemini API · ChromaDB RAG · PostgreSQL MCP Server · Security Guardrails · Whisper & TTS"
 )
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "last_created_ticket" not in st.session_state:
+    st.session_state.last_created_ticket = None
 
 
-def _fetch_health() -> dict | None:
+def _fetch_health() -> tuple[dict | None, str | None]:
     try:
         resp = httpx.get(f"{BACKEND_URL}/health", timeout=5.0)
         if resp.status_code == 200:
-            return resp.json()
+            return resp.json(), None
+        return None, f"Health check returned HTTP {resp.status_code}"
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _extract_error_detail(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and "detail" in data:
+            return str(data["detail"])
     except Exception:
-        return None
-    return None
+        pass
+    return resp.text or f"HTTP {resp.status_code}"
 
 
 def _render_assistant_message(msg: dict) -> None:
@@ -76,7 +88,38 @@ def _render_assistant_message(msg: dict) -> None:
                 st.code(c["snippet"], language="markdown")
 
     if msg.get("ticket_created"):
-        st.success(f"Ticket Created: `{msg['ticket_created'].get('ticket_id')}`")
+        tkt = msg["ticket_created"]
+        st.success(
+            f"Ticket Created: `{tkt.get('ticket_id')}` "
+            f"({tkt.get('category')} · {tkt.get('priority')} · {tkt.get('status')})"
+        )
+
+
+health, health_err = _fetch_health()
+
+# Top status bar showing backend, database backend, and connection transparency
+if health:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Backend API", "Connected")
+    db_name = health.get("db_backend", "unknown")
+    c2.metric("Database Backend", db_name)
+    c3.metric("LLM Mode", health.get("llm_provider", "unknown"))
+    c4.metric(
+        "RAG & Voice",
+        f"{health.get('rag_chunks_indexed', 0)} chunks · {'Whisper OK' if health.get('whisper_available') else 'No Whisper'}",
+    )
+    if db_name == "sqlite-fallback":
+        st.warning(
+            "**Database Notice:** PostgreSQL is currently unreachable, so the read-only SQLite fallback "
+            f"(`sqlite-fallback`) is active. Connection detail: `{health.get('db_error') or 'connection failed'}`"
+        )
+    elif db_name == "unavailable":
+        st.error(
+            "**Database Error:** PostgreSQL is unreachable and SQLite fallback is disabled. "
+            f"Detail: `{health.get('db_error') or 'connection failed'}`"
+        )
+else:
+    st.error(f"**Backend Unreachable** at `{BACKEND_URL}` ({health_err})")
 
 
 with st.sidebar:
@@ -104,7 +147,8 @@ with st.sidebar:
                 try:
                     raw_bytes = audio_source.getvalue()
                     filename = getattr(audio_source, "name", "voice.wav") or "voice.wav"
-                    files = {"audio": (filename, raw_bytes, "audio/wav")}
+                    mime_type = getattr(audio_source, "type", None) or "audio/wav"
+                    files = {"audio": (filename, raw_bytes, mime_type)}
                     data = {"employee_id": employee_id, "include_audio": "true"}
                     resp = httpx.post(f"{BACKEND_URL}/voice", files=files, data=data, timeout=90.0)
                     if resp.status_code == 200:
@@ -133,7 +177,7 @@ with st.sidebar:
                         )
                         st.rerun()
                     else:
-                        st.error(f"Voice endpoint error ({resp.status_code}): {resp.text}")
+                        st.error(f"Voice error ({resp.status_code}): {_extract_error_detail(resp)}")
                 except Exception as exc:
                     st.error(f"Failed to contact backend /voice: {exc}")
 
@@ -148,34 +192,76 @@ with st.sidebar:
         if submitted:
             if not employee_id:
                 st.error("Please enter your Employee ID above to create a ticket.")
-            elif not t_subj or not t_desc:
-                st.error("Subject and description are required.")
+            elif len(t_subj.strip()) < 3 or len(t_desc.strip()) < 5:
+                st.error("Subject (min 3 chars) and description (min 5 chars) are required.")
             else:
-                try:
-                    r = httpx.post(
-                        f"{BACKEND_URL}/tickets",
-                        json={
-                            "employee_id": employee_id,
-                            "category": t_cat,
-                            "priority": t_prio,
-                            "subject": t_subj,
-                            "description": t_desc,
-                        },
-                        timeout=20.0,
-                    )
-                    if r.status_code == 200:
-                        tkt = r.json().get("ticket", {})
-                        st.success(f"Created ticket `{tkt.get('ticket_id')}`")
+                with st.spinner("Creating support ticket via MCP..."):
+                    try:
+                        r = httpx.post(
+                            f"{BACKEND_URL}/tickets",
+                            json={
+                                "employee_id": employee_id,
+                                "category": t_cat,
+                                "priority": t_prio,
+                                "subject": t_subj.strip(),
+                                "description": t_desc.strip(),
+                            },
+                            timeout=20.0,
+                        )
+                        if r.status_code == 200:
+                            tkt = r.json().get("ticket", {})
+                            st.session_state.last_created_ticket = tkt
+                        else:
+                            st.error(f"Ticket creation rejected: {_extract_error_detail(r)}")
+                    except Exception as exc:
+                        st.error(f"Ticket creation failed: {exc}")
+
+    if st.session_state.last_created_ticket:
+        tkt = st.session_state.last_created_ticket
+        st.success(
+            f"Ticket Confirmed: `{tkt.get('ticket_id')}`\n\n"
+            f"- Employee: `{tkt.get('employee_id')}`\n"
+            f"- Category / Priority: `{tkt.get('category')}` / `{tkt.get('priority')}`\n"
+            f"- Status: `{tkt.get('status')}`"
+        )
+
+    if employee_id:
+        with st.expander("📋 Stored Tickets for Employee", expanded=False):
+            try:
+                t_resp = httpx.get(
+                    f"{BACKEND_URL}/tickets",
+                    params={"employee_id": employee_id},
+                    timeout=5.0,
+                )
+                if t_resp.status_code == 200:
+                    tickets = t_resp.json().get("tickets", [])
+                    if not tickets:
+                        st.caption(f"No mock tickets recorded for {employee_id}.")
                     else:
-                        st.error(r.text)
-                except Exception as exc:
-                    st.error(f"Ticket creation failed: {exc}")
+                        for item in reversed(tickets[-5:]):
+                            st.markdown(
+                                f"- **`{item.get('ticket_id')}`** [{item.get('category')} | {item.get('priority')} | {item.get('status')}] — {item.get('subject')}"
+                            )
+                else:
+                    st.error(_extract_error_detail(t_resp))
+            except Exception as exc:
+                st.caption(f"Unable to fetch tickets: {exc}")
 
     st.divider()
     st.header("🩺 System Status")
-    health = _fetch_health()
     if health:
         st.success("Backend Connected")
+        if st.button("Reindex Policy Docs", use_container_width=True):
+            with st.spinner("Re-indexing ChromaDB policy documents..."):
+                try:
+                    rx = httpx.post(f"{BACKEND_URL}/policies/reindex", timeout=30.0)
+                    if rx.status_code == 200:
+                        rx_body = rx.json()
+                        st.success(f"Re-indexed {rx_body.get('reindexed_chunks')} chunks.")
+                    else:
+                        st.error(_extract_error_detail(rx))
+                except Exception as exc:
+                    st.error(f"Re-index failed: {exc}")
         st.json(health)
     else:
         st.error(f"Backend unreachable at {BACKEND_URL}")
@@ -224,6 +310,6 @@ if prompt := st.chat_input("Ask an HR policy, IT support, or personal leave bala
                     _render_assistant_message(msg_obj)
                     st.session_state.messages.append(msg_obj)
                 else:
-                    st.error(f"Backend error ({resp.status_code}): {resp.text}")
+                    st.error(f"Backend error ({resp.status_code}): {_extract_error_detail(resp)}")
             except Exception as exc:
                 st.error(f"Could not connect to backend API at {BACKEND_URL}: {exc}")

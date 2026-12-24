@@ -65,15 +65,23 @@ def test_missing_employee_id_requires_authentication():
     assert not res.security.allowed
 
 
-def test_mock_create_ticket_tool_via_agent():
-    res = run_helpdesk_agent(
-        "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
-        employee_id="E101",
-    )
-    assert res.route == "ticket"
-    assert res.ticket_created is not None
-    assert res.ticket_created["employee_id"] == "E101"
-    assert res.ticket_created["ticket_id"].startswith("TKT-2026-")
+def test_mock_create_ticket_tool_via_agent(monkeypatch, tmp_path):
+    from app.config import get_settings
+
+    monkeypatch.setenv("MOCK_TICKETS_PATH", str(tmp_path / "agent_tickets.json"))
+    get_settings.cache_clear()
+    try:
+        res = run_helpdesk_agent(
+            "Please create a ticket: my corporate VPN keeps disconnecting every 30 minutes.",
+            employee_id="E101",
+        )
+        assert res.route == "ticket"
+        assert res.ticket_created is not None
+        assert res.ticket_created["employee_id"] == "E101"
+        assert res.ticket_created["ticket_id"].startswith("TKT-2026-")
+    finally:
+        monkeypatch.delenv("MOCK_TICKETS_PATH", raising=False)
+        get_settings.cache_clear()
 
 
 def test_direct_mcp_authorization_rejection():
@@ -452,3 +460,70 @@ def test_mcp_create_ticket_validation_and_cross_employee_protection(monkeypatch,
     assert valid_ticket["ticket"]["priority"] == "P2"
     assert "user@personal.example" not in valid_ticket["ticket"]["description"]
     assert "[REDACTED_EMAIL]" in valid_ticket["ticket"]["description"]
+
+
+def test_agent_routes_profile_assets_and_tickets_queries():
+    profile_res = run_helpdesk_agent("Show my department and manager profile.", employee_id="E102")
+    assert profile_res.route == "database"
+    assert profile_res.tool_used == "get_employee_profile"
+    assert "Maya Lin" in profile_res.answer
+    assert "Product Design" in profile_res.answer
+
+    asset_res = run_helpdesk_agent("What laptop is assigned to employee E101?", employee_id="E101")
+    assert asset_res.route == "database"
+    assert asset_res.tool_used == "get_employee_it_assets"
+    assert "MacBook Pro" in asset_res.answer
+
+    ticket_res = run_helpdesk_agent("Show my existing helpdesk tickets.", employee_id="E101")
+    assert ticket_res.route == "database"
+    assert ticket_res.tool_used == "get_employee_tickets"
+    assert "TKT-2026-0001" in ticket_res.answer
+
+
+def test_api_health_tickets_and_reindex_endpoints(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.api.main import app
+    from app.config import get_settings
+
+    ticket_file = tmp_path / "api_tickets.json"
+    monkeypatch.setenv("MOCK_TICKETS_PATH", str(ticket_file))
+    get_settings.cache_clear()
+
+    client = TestClient(app)
+
+    try:
+        health_resp = client.get("/health")
+        assert health_resp.status_code == 200
+        health_data = health_resp.json()
+        assert health_data["status"] == "ok"
+        assert "db_backend" in health_data
+        assert "db_error" in health_data
+
+        create_resp = client.post(
+            "/tickets",
+            json={
+                "employee_id": "E102",
+                "category": "IT",
+                "priority": "P2",
+                "subject": "Monitor adapter request",
+                "description": "Need a USB-C to HDMI adapter for office desk.",
+            },
+        )
+        assert create_resp.status_code == 200
+        created = create_resp.json()["ticket"]
+        assert created["ticket_id"].startswith("TKT-2026-")
+
+        list_resp = client.get("/tickets", params={"employee_id": "E102"})
+        assert list_resp.status_code == 200
+        assert any(t["ticket_id"] == created["ticket_id"] for t in list_resp.json()["tickets"])
+
+        bad_list_resp = client.get("/tickets", params={"employee_id": "INVALID"})
+        assert bad_list_resp.status_code == 400
+
+        reindex_resp = client.post("/policies/reindex")
+        assert reindex_resp.status_code == 200
+        assert reindex_resp.json()["reindexed_chunks"] >= 20
+    finally:
+        monkeypatch.delenv("MOCK_TICKETS_PATH", raising=False)
+        get_settings.cache_clear()

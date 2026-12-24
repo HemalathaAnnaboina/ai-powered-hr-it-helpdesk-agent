@@ -178,6 +178,7 @@ class HealthResponse(BaseModel):
     status: str
     llm_provider: str
     db_backend: str
+    db_error: str | None = None
     rag_chunks_indexed: int
     embedding_backend: str
     whisper_available: bool

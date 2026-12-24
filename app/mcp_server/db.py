@@ -84,24 +84,30 @@ def _execute_sqlite_readonly(
         return [dict(r) for r in cur.fetchall()]
 
 
-def detect_db_backend() -> str:
-    """Return 'postgresql' if Postgres is reachable, else 'sqlite-fallback' or 'unavailable'."""
+def detect_db_status() -> dict[str, str | None]:
+    """Return active DB backend and sanitized connection error (if PostgreSQL is unreachable)."""
     settings = get_settings()
     try:
         conn = _connect_postgres(settings.database_url)
-    except (psycopg.OperationalError, OSError):
+    except (psycopg.OperationalError, OSError) as exc:
+        err = _sanitize_error_message(str(exc))
         if settings.allow_sqlite_fallback:
-            return "sqlite-fallback"
-        return "unavailable"
+            return {"backend": "sqlite-fallback", "error": err}
+        return {"backend": "unavailable", "error": err}
 
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
-        return "postgresql"
+        return {"backend": "postgresql", "error": None}
     except psycopg.Error as exc:
         logger.error("PostgreSQL health probe query failed: %s", exc)
         raise
+
+
+def detect_db_backend() -> str:
+    """Return 'postgresql' if Postgres is reachable, else 'sqlite-fallback' or 'unavailable'."""
+    return str(detect_db_status()["backend"])
 
 
 def execute_read_only_query(pg_sql: str, sqlite_sql: str, params: tuple[Any, ...]) -> tuple[list[dict[str, Any]], str]:

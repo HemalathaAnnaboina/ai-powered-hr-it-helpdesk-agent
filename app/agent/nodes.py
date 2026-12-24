@@ -15,6 +15,10 @@ from app.rag.retriever import get_policy_retriever, is_ambiguous_query
 from app.schemas import SecurityCheckResult
 
 EMPLOYEE_ID_MENTION_RE = re.compile(r"\b(E\d{3,6})\b", re.IGNORECASE)
+MY_RECORD_RE = re.compile(
+    r"\bmy\b.{0,30}\b(leave|pto|sick|vacation|profile|department|manager|laptop|asset|device|vpn|warranty|tickets?|wfh)\b",
+    re.IGNORECASE,
+)
 
 PERSONAL_DB_CUES = (
     "do i have",
@@ -93,7 +97,7 @@ def router_node(state: AgentState) -> AgentState:
         return {"route": "ticket", "mentioned_employee_id": mentioned_id}
 
     # Route to database if an employee ID is referenced or personal record cues match
-    if mentioned_id or any(cue in q_lower for cue in PERSONAL_DB_CUES):
+    if mentioned_id or MY_RECORD_RE.search(question) or any(cue in q_lower for cue in PERSONAL_DB_CUES):
         # Distinguish "What is the annual leave policy?" (RAG) vs "How many leave days does E102 / do I have left?" (DB)
         if not mentioned_id and "policy" in q_lower and "my " not in q_lower:
             return {"route": "rag", "mentioned_employee_id": None}
@@ -311,6 +315,7 @@ def ticket_node(state: AgentState) -> AgentState:
         "create_ticket",
         {
             "employee_id": requester_id,
+            "requester_employee_id": requester_id,
             "category": category,
             "priority": priority,
             "subject": question[:120],
