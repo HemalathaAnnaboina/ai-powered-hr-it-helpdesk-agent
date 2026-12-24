@@ -170,7 +170,7 @@ class HelpdeskLLM:
                 "You are an enterprise HR and IT Helpdesk assistant.\n"
                 "Answer the user's question accurately using ONLY the verified employee database record below.\n"
                 "Do not expose email addresses, phone numbers, or unrelated private data unless directly needed; "
-                "prioritize the requested HR/IT figures clearly.\n\n"
+                "when reporting leave balances, always list annual leave and sick leave balances separately.\n\n"
                 f"Verified Database Payload:\n{json.dumps(db_payload, indent=2, default=str)}\n\n"
                 f"User Question: {question}\n"
             )
@@ -195,12 +195,13 @@ class HelpdeskLLM:
         name = payload.get("full_name", "Employee")
 
         if "annual_leave_remaining" in payload and any(
-            kw in q_lower for kw in ("leave", "vacation", "pto", "sick", "days")
+            kw in q_lower for kw in ("leave", "leaves", "vacation", "pto", "sick", "days")
         ):
             return (
-                f"Employee **{emp_id} ({name})** currently has **{payload['annual_leave_remaining']} annual leave days** "
-                f"remaining (out of {payload['annual_leave_total']} total, with {payload['annual_leave_used']} used) "
-                f"and **{payload['sick_leave_remaining']} sick leave days** remaining."
+                f"Leave balance for **{emp_id} ({name})**:\n"
+                f"- **Annual Leave:** **{payload['annual_leave_remaining']} days** remaining "
+                f"(out of {payload['annual_leave_total']} total, {payload['annual_leave_used']} used)\n"
+                f"- **Sick Leave:** **{payload['sick_leave_remaining']} days** remaining"
             )
 
         if "assets" in payload:

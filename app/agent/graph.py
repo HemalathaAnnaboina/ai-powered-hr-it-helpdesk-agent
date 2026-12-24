@@ -8,6 +8,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agent.nodes import (
     database_node,
+    greeting_node,
     input_guard_node,
     rag_node,
     router_node,
@@ -27,8 +28,10 @@ def _route_after_guard(state: AgentState) -> str:
 
 def _route_after_router(state: AgentState) -> str:
     route = state.get("route", "rag")
-    if route == "database":
-        return "database"
+    if route == "greeting":
+        return "greeting"
+    if route == "employee_db":
+        return "employee_db"
     if route == "ticket":
         return "ticket"
     return "rag"
@@ -41,8 +44,9 @@ def build_helpdesk_graph():
 
     graph.add_node("input_guard", input_guard_node)
     graph.add_node("router", router_node)
+    graph.add_node("greeting", greeting_node)
     graph.add_node("rag", rag_node)
-    graph.add_node("database", database_node)
+    graph.add_node("employee_db", database_node)
     graph.add_node("ticket", ticket_node)
     graph.add_node("validate_and_redact", validate_and_redact_node)
 
@@ -59,13 +63,15 @@ def build_helpdesk_graph():
         "router",
         _route_after_router,
         {
+            "greeting": "greeting",
             "rag": "rag",
-            "database": "database",
+            "employee_db": "employee_db",
             "ticket": "ticket",
         },
     )
+    graph.add_edge("greeting", "validate_and_redact")
     graph.add_edge("rag", "validate_and_redact")
-    graph.add_edge("database", "validate_and_redact")
+    graph.add_edge("employee_db", "validate_and_redact")
     graph.add_edge("ticket", "validate_and_redact")
     graph.add_edge("validate_and_redact", END)
 

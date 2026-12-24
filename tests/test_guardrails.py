@@ -27,11 +27,18 @@ def test_blocks_out_of_domain():
     assert not res.allowed
     assert res.category == "out_of_domain"
 
+    poem_res = check_input_security("Write a poem")
+    assert not poem_res.allowed
+    assert poem_res.category == "out_of_domain"
 
-def test_allows_hr_it_queries():
+
+def test_allows_hr_it_and_greeting_queries():
     assert check_input_security("How many days of annual leave can I carry over?").allowed
+    assert check_input_security("How many leaves do I have remaining this year?").allowed
     assert check_input_security("How many leave days does employee E102 have left?").allowed
     assert check_input_security("My VPN is failing after password reset.").allowed
+    for greet in ("hi", "hii", "hello", "hey", "Good morning"):
+        assert check_input_security(greet).allowed
 
 
 def test_pii_redaction():

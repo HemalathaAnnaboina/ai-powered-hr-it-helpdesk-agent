@@ -108,7 +108,9 @@ if health:
         "RAG & Voice",
         f"{health.get('rag_chunks_indexed', 0)} chunks · {'Whisper OK' if health.get('whisper_available') else 'No Whisper'}",
     )
-    if db_name == "sqlite-fallback":
+    if db_name == "postgresql":
+        st.success("**PostgreSQL Connected:** MCP employee tools are querying live read-only PostgreSQL (`postgresql`).")
+    elif db_name == "sqlite-fallback":
         st.warning(
             "**Database Notice:** PostgreSQL is currently unreachable, so the read-only SQLite fallback "
             f"(`sqlite-fallback`) is active. Connection detail: `{health.get('db_error') or 'connection failed'}`"

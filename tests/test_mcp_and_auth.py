@@ -43,11 +43,39 @@ def test_mcp_server_exposes_expected_tools():
 
 def test_authorized_leave_balance_query():
     res = run_helpdesk_agent("How many leave days does employee E102 have left?", employee_id="E102")
-    assert res.route == "database"
+    assert res.route == "employee_db"
     assert res.security.allowed
     assert res.tool_used == "get_leave_balance"
     assert "12" in res.answer
+    assert "9" in res.answer
     assert "Maya Lin" in res.answer
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "How many leaves do I have remaining this year?",
+        "My remaining leaves",
+        "My leave balance for E102",
+    ],
+)
+def test_first_person_leave_balance_routes_to_employee_db(query):
+    res = run_helpdesk_agent(query, employee_id="E102")
+    assert res.route == "employee_db"
+    assert res.security.allowed
+    assert res.tool_used == "get_leave_balance"
+    assert "Annual Leave" in res.answer and "12" in res.answer
+    assert "Sick Leave" in res.answer and "9" in res.answer
+
+
+@pytest.mark.parametrize("greeting", ["hi", "hii", "hello", "hey", "Good morning"])
+def test_greeting_routes_without_rag_or_db(greeting):
+    res = run_helpdesk_agent(greeting, employee_id="E102")
+    assert res.route == "greeting"
+    assert res.security.allowed
+    assert res.tool_used is None
+    assert res.citations == []
+    assert "helpdesk" in res.answer.lower() or "hello" in res.answer.lower()
 
 
 def test_unauthorized_cross_employee_query_blocked():
@@ -464,18 +492,18 @@ def test_mcp_create_ticket_validation_and_cross_employee_protection(monkeypatch,
 
 def test_agent_routes_profile_assets_and_tickets_queries():
     profile_res = run_helpdesk_agent("Show my department and manager profile.", employee_id="E102")
-    assert profile_res.route == "database"
+    assert profile_res.route == "employee_db"
     assert profile_res.tool_used == "get_employee_profile"
     assert "Maya Lin" in profile_res.answer
     assert "Product Design" in profile_res.answer
 
     asset_res = run_helpdesk_agent("What laptop is assigned to employee E101?", employee_id="E101")
-    assert asset_res.route == "database"
+    assert asset_res.route == "employee_db"
     assert asset_res.tool_used == "get_employee_it_assets"
     assert "MacBook Pro" in asset_res.answer
 
     ticket_res = run_helpdesk_agent("Show my existing helpdesk tickets.", employee_id="E101")
-    assert ticket_res.route == "database"
+    assert ticket_res.route == "employee_db"
     assert ticket_res.tool_used == "get_employee_tickets"
     assert "TKT-2026-0001" in ticket_res.answer
 

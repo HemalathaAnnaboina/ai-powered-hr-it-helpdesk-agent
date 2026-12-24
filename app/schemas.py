@@ -143,7 +143,16 @@ class ChatResponse(BaseModel):
     """Structured response payload returned by /chat and /voice."""
 
     answer: str
-    route: Literal["rag", "database", "ticket", "blocked", "out_of_domain", "auth_required", "no_source"]
+    route: Literal[
+        "greeting",
+        "rag",
+        "employee_db",
+        "ticket",
+        "blocked",
+        "out_of_domain",
+        "auth_required",
+        "no_source",
+    ]
     citations: list[Citation] = Field(default_factory=list)
     security: SecurityCheckResult
     tool_used: str | None = None

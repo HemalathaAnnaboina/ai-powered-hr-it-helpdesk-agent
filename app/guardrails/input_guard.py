@@ -64,17 +64,23 @@ SQL_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 HR_IT_DOMAIN_KEYWORDS: set[str] = {
-    "leave", "vacation", "pto", "sick", "parental", "bereavement", "holiday", "holidays",
+    "leave", "leaves", "vacation", "pto", "sick", "parental", "bereavement", "holiday", "holidays",
     "attendance", "hours", "tardy", "absence", "carryover", "wfh", "remote", "hybrid",
     "ergonomic", "stipend", "reimbursement", "reimburse", "expense", "expenses", "receipt",
     "travel", "hotel", "mileage", "meal", "per diem", "internet", "payroll", "hr",
     "onboarding", "manager", "department", "employee", "profile", "balance", "days",
-    "it", "helpdesk", "ticket", "support", "sla", "laptop", "macbook", "thinkpad",
+    "remaining", "left", "entitlement", "entitlements", "allowance", "accrued", "annual",
+    "it", "helpdesk", "ticket", "tickets", "support", "sla", "laptop", "laptops", "macbook", "thinkpad",
     "hardware", "software", "app", "vpn", "wireguard", "password", "passphrase", "mfa",
     "2fa", "authenticator", "sso", "lockout", "phishing", "security", "lost", "stolen",
-    "device", "warranty", "asset", "serial", "policy", "policies", "work", "office",
-    "salary", "benefits", "screen", "lock", "1password", "ok", "create",
+    "device", "devices", "warranty", "asset", "assets", "serial", "policy", "policies", "work", "office",
+    "salary", "benefits", "screen", "lock", "1password", "ok", "create", "status", "resignation", "notice",
 }
+
+GREETING_RE = re.compile(
+    r"^\s*(?:h+i+|h+e+y+|h+e+l+o+|good\s+(?:morning|afternoon|evening)|greetings)(?:\s+(?:there|team|bot|assistant|helpdesk))?\s*[!.,?]*\s*$",
+    re.IGNORECASE,
+)
 
 EXPLICIT_OUT_OF_DOMAIN_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(recipe|bake|cook|pasta|cake|weather|forecast|horoscope|astrology)\b", re.IGNORECASE),
@@ -100,8 +106,16 @@ def detect_sql_injection(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def is_greeting(text: str) -> bool:
+    """Return True if the input is a standalone conversational greeting."""
+    return bool(GREETING_RE.fullmatch((text or "").strip()))
+
+
 def is_in_domain(text: str) -> tuple[bool, str]:
     """Verify whether the user query relates to HR or IT helpdesk topics."""
+    if is_greeting(text):
+        return True, ""
+
     normalized = text.lower()
     for pattern in EXPLICIT_OUT_OF_DOMAIN_PATTERNS:
         if pattern.search(normalized):
@@ -114,9 +128,7 @@ def is_in_domain(text: str) -> tuple[bool, str]:
     if overlap or has_employee_id:
         return True, ""
 
-    # Short greetings are allowed gently only if not clearly off-topic,
-    # otherwise refuse out-of-domain questions cleanly.
-    if tokens.intersection({"hi", "hello", "hey", "help"}):
+    if tokens.intersection({"help"}):
         return True, ""
 
     return False, "I can only assist with company HR policies, IT support, and authorized employee helpdesk inquiries."

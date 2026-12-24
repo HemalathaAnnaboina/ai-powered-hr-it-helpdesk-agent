@@ -14,8 +14,9 @@ class AgentState(TypedDict, total=False):
     employee_id: str | None
     mentioned_employee_id: str | None
     route: Literal[
+        "greeting",
         "rag",
-        "database",
+        "employee_db",
         "ticket",
         "blocked",
         "out_of_domain",

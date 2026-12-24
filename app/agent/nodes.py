@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from app.agent.state import AgentState
-from app.guardrails.input_guard import check_input_security
+from app.guardrails.input_guard import check_input_security, is_greeting
 from app.guardrails.output_guard import redact_pii, validate_tool_output
 from app.llm.gemini_client import get_llm_client
 from app.mcp_server.client import call_mcp_tool_sync
@@ -16,15 +16,18 @@ from app.schemas import SecurityCheckResult
 
 EMPLOYEE_ID_MENTION_RE = re.compile(r"\b(E\d{3,6})\b", re.IGNORECASE)
 MY_RECORD_RE = re.compile(
-    r"\bmy\b.{0,30}\b(leave|pto|sick|vacation|profile|department|manager|laptop|asset|device|vpn|warranty|tickets?|wfh)\b",
+    r"\b(?:my|do\s+i\s+have|have\s+i)\b.{0,35}\b(leaves?|pto|sick|vacation|profile|department|manager|laptop|asset|device|vpn|warranty|tickets?|wfh)\b",
     re.IGNORECASE,
 )
 
 PERSONAL_DB_CUES = (
     "do i have",
     "i have left",
+    "i have remaining",
     "my leave",
+    "my leaves",
     "my remaining leave",
+    "my remaining leaves",
     "my pto",
     "my sick",
     "my vacation",
@@ -86,9 +89,12 @@ def input_guard_node(state: AgentState) -> AgentState:
 
 
 def router_node(state: AgentState) -> AgentState:
-    """Classify the safe user question into ticket, database (MCP), or policy RAG."""
+    """Classify the safe user question into greeting, ticket, employee_db (MCP), or policy RAG."""
     question = state["question"]
     q_lower = question.lower()
+
+    if is_greeting(question):
+        return {"route": "greeting", "mentioned_employee_id": None}
 
     mention_match = EMPLOYEE_ID_MENTION_RE.search(question)
     mentioned_id = mention_match.group(1).upper() if mention_match else None
@@ -96,14 +102,34 @@ def router_node(state: AgentState) -> AgentState:
     if any(cue in q_lower for cue in TICKET_INTENT_CUES):
         return {"route": "ticket", "mentioned_employee_id": mentioned_id}
 
-    # Route to database if an employee ID is referenced or personal record cues match
+    # Route to employee_db if an employee ID is referenced or personal record cues match
     if mentioned_id or MY_RECORD_RE.search(question) or any(cue in q_lower for cue in PERSONAL_DB_CUES):
-        # Distinguish "What is the annual leave policy?" (RAG) vs "How many leave days does E102 / do I have left?" (DB)
+        # Distinguish "What is the annual leave policy?" (RAG) vs "How many leaves do I have remaining?" (employee_db)
         if not mentioned_id and "policy" in q_lower and "my " not in q_lower:
             return {"route": "rag", "mentioned_employee_id": None}
-        return {"route": "database", "mentioned_employee_id": mentioned_id}
+        return {"route": "employee_db", "mentioned_employee_id": mentioned_id}
 
     return {"route": "rag", "mentioned_employee_id": None}
+
+
+def greeting_node(state: AgentState) -> AgentState:
+    """Respond to conversational greetings without invoking RAG or database tools."""
+    emp_id = (state.get("employee_id") or "").strip().upper()
+    identity_note = f" (signed in as **{emp_id}**)" if emp_id else ""
+    return {
+        "route": "greeting",
+        "citations": [],
+        "mcp_tool_name": None,
+        "draft_answer": (
+            f"Hello{identity_note}! Welcome to the Acme Tech Corp **HR & IT Helpdesk Assistant**. "
+            "I can help you with:\n"
+            "- **Company HR & IT Policies** (annual/sick leave, WFH rules, expense reimbursement, IT SLAs, VPN & password/MFA policies)\n"
+            "- **Your Employee Records** (leave balances, workplace profile, assigned IT assets, and open tickets)\n"
+            "- **Support Tickets** (creating a helpdesk ticket for unresolved HR or IT issues)\n\n"
+            "How can I assist you today?"
+        ),
+        "llm_mode": "greeting-template",
+    }
 
 
 def rag_node(state: AgentState) -> AgentState:
@@ -249,7 +275,7 @@ def database_node(state: AgentState) -> AgentState:
 
     if payload.get("found") is False:
         return {
-            "route": "database",
+            "route": "employee_db",
             "mcp_tool_name": tool_name,
             "tool_output": payload,
             "citations": [],
@@ -260,7 +286,7 @@ def database_node(state: AgentState) -> AgentState:
 
     answer, llm_mode = llm.generate_db_answer(question, payload)
     return {
-        "route": "database",
+        "route": "employee_db",
         "mcp_tool_name": tool_name,
         "tool_output": payload,
         "citations": [],
