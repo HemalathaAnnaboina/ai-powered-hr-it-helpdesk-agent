@@ -147,11 +147,19 @@ class PolicyVectorStore:
             pass
         self._collection = self._get_or_create_collection(corpus_fp=corpus_fp)
 
+    def _refresh_collection_if_missing(self) -> int:
+        """Recover transparently if another process recreated the ChromaDB collection on disk."""
+        try:
+            return self._collection.count()
+        except Exception:
+            self._collection = self._get_or_create_collection()
+            return self._collection.count()
+
     def ensure_indexed(self, force_reindex: bool = False) -> int:
         """Index policy documents if collection is empty, stale, or `force_reindex` is True."""
         chunks: list[PolicyChunk] = load_policy_chunks(self.policies_dir)
         target_fp = _corpus_fingerprint(chunks)
-        existing_count = self._collection.count()
+        existing_count = self._refresh_collection_if_missing()
         meta = self._collection.metadata or {}
 
         if (
@@ -206,26 +214,36 @@ class PolicyVectorStore:
 
     def count(self) -> int:
         """Return number of indexed chunks."""
-        return self._collection.count()
+        return self._refresh_collection_if_missing()
 
     def query(self, query_text: str, top_k: int = 4) -> list[dict[str, Any]]:
         """Query ChromaDB and return normalized chunk matches with relevance scores."""
         if not (query_text or "").strip():
             return []
 
-        if self._collection.count() == 0:
+        if self._refresh_collection_if_missing() == 0:
             self.ensure_indexed()
 
-        total_count = self._collection.count()
+        total_count = self._refresh_collection_if_missing()
         if total_count == 0:
             return []
 
         n_results = min(max(1, top_k), total_count)
-        raw = self._collection.query(
-            query_texts=[query_text],
-            n_results=n_results,
-            include=["documents", "metadatas", "distances"],
-        )
+        try:
+            raw = self._collection.query(
+                query_texts=[query_text],
+                n_results=n_results,
+                include=["documents", "metadatas", "distances"],
+            )
+        except Exception:
+            self._collection = self._get_or_create_collection()
+            if self._collection.count() == 0:
+                self.ensure_indexed()
+            raw = self._collection.query(
+                query_texts=[query_text],
+                n_results=min(max(1, top_k), max(1, self._collection.count())),
+                include=["documents", "metadatas", "distances"],
+            )
 
         docs = (raw.get("documents") or [[]])[0]
         metas = (raw.get("metadatas") or [[]])[0]
