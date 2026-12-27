@@ -64,23 +64,41 @@ SQL_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 HR_IT_DOMAIN_KEYWORDS: set[str] = {
-    "leave", "leaves", "vacation", "pto", "sick", "parental", "bereavement", "holiday", "holidays",
-    "attendance", "hours", "tardy", "absence", "carryover", "wfh", "remote", "hybrid",
-    "ergonomic", "stipend", "reimbursement", "reimburse", "expense", "expenses", "receipt",
-    "travel", "hotel", "mileage", "meal", "per diem", "internet", "payroll", "hr",
-    "onboarding", "manager", "department", "employee", "profile", "balance", "days",
-    "remaining", "left", "entitlement", "entitlements", "allowance", "accrued", "annual",
-    "it", "helpdesk", "ticket", "tickets", "support", "sla", "laptop", "laptops", "macbook", "thinkpad",
-    "hardware", "software", "app", "vpn", "wireguard", "password", "passphrase", "mfa",
-    "2fa", "authenticator", "sso", "lockout", "phishing", "security", "lost", "stolen",
-    "device", "devices", "warranty", "asset", "assets", "serial", "policy", "policies", "work", "office",
-    "salary", "benefits", "screen", "lock", "1password", "ok", "create", "status", "resignation", "notice",
+    "leave", "leaves", "vacation", "pto", "sick", "casual", "maternity", "paternity",
+    "parental", "bereavement", "holiday", "holidays", "attendance", "hours", "tardy",
+    "absence", "carryover", "wfh", "remote", "hybrid", "ergonomic", "stipend",
+    "reimbursement", "reimburse", "expense", "expenses", "receipt", "travel", "hotel",
+    "mileage", "meal", "per diem", "internet", "payroll", "hr", "onboarding", "manager",
+    "department", "employee", "profile", "balance", "days", "remaining", "left",
+    "taken", "used", "available", "allocated", "entitlement", "entitlements", "allowance",
+    "accrued", "annual", "it", "helpdesk", "ticket", "tickets", "support", "sla",
+    "laptop", "laptops", "macbook", "thinkpad", "hardware", "software", "app", "vpn",
+    "wireguard", "password", "passphrase", "reset", "mfa", "2fa", "authenticator", "sso",
+    "lockout", "phishing", "security", "lost", "stolen", "device", "devices", "warranty",
+    "asset", "assets", "serial", "policy", "policies", "work", "office", "salary",
+    "benefits", "screen", "lock", "1password", "ok", "create", "status", "resignation",
+    "notice", "email", "access", "connecting", "working", "id",
+    # Telugish & romanized Telugu HR/IT terms
+    "enni", "unnayi", "migilayi", "naaku", "nenu", "vadukunnanu", "selavu", "selavulu",
+    "cheppu", "namaskaram", "sare", "avunu", "kadhu", "dhanyavadalu",
 }
 
 GREETING_RE = re.compile(
-    r"^\s*(?:h+i+|h+e+y+|h+e+l+o+|good\s+(?:morning|afternoon|evening)|greetings)(?:\s+(?:there|team|bot|assistant|helpdesk))?\s*[!.,?]*\s*$",
+    r"^\s*(?:h+i+|h+e+y+|h+e+l+o+|good\s+(?:morning|afternoon|evening)|greetings|namaskaram|నమస్కారం)"
+    r"(?:\s+(?:there|team|bot|assistant|helpdesk))?\s*[!.,?]*\s*$",
     re.IGNORECASE,
 )
+
+FOLLOWUP_RE = re.compile(
+    r"^\s*(?:h+u+h*|h+m+|u+h+|o+h+|o+k+a*y*|k+|y+e+s+|y+e+a+h*|y+e+p+|y+u+p+|"
+    r"n+o+|n+o+p+e+|n+a+h+|thanks?|thank\s+you|thx|ty|got\s+it|understood|cool|great|"
+    r"sure|alright|tell\s+me\s+more|continue|go\s+on|more\s+(?:info|details)|elaborate|"
+    r"please\s+explain|what\s+else|sare|avunu|kadhu|dhanyavadalu|సరే|అవును|కాదు|ధన్యవాదాలు)"
+    r"\s*[!.,?]*\s*$",
+    re.IGNORECASE,
+)
+
+TELUGU_SCRIPT_HR_RE = re.compile(r"(లీవ్|లీవ్స్|సెలవు|సెలవులు|నమస్కారం|ధన్యవాదాలు|సరే|అవును)")
 
 EXPLICIT_OUT_OF_DOMAIN_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(recipe|bake|cook|pasta|cake|weather|forecast|horoscope|astrology)\b", re.IGNORECASE),
@@ -111,15 +129,23 @@ def is_greeting(text: str) -> bool:
     return bool(GREETING_RE.fullmatch((text or "").strip()))
 
 
+def is_conversation_followup(text: str) -> bool:
+    """Return True if the input is a short acknowledgment or conversational follow-up."""
+    return bool(FOLLOWUP_RE.fullmatch((text or "").strip()))
+
+
 def is_in_domain(text: str) -> tuple[bool, str]:
-    """Verify whether the user query relates to HR or IT helpdesk topics."""
-    if is_greeting(text):
+    """Verify whether the user query relates to HR, IT helpdesk, or conversational follow-ups."""
+    if is_greeting(text) or is_conversation_followup(text):
         return True, ""
 
     normalized = text.lower()
     for pattern in EXPLICIT_OUT_OF_DOMAIN_PATTERNS:
         if pattern.search(normalized):
             return False, "Query falls outside HR and IT Helpdesk scope."
+
+    if TELUGU_SCRIPT_HR_RE.search(text):
+        return True, ""
 
     tokens = set(re.findall(r"[a-z0-9_]+", normalized))
     has_employee_id = bool(re.search(r"\bE\d{3,6}\b", text, re.IGNORECASE))

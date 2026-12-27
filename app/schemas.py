@@ -11,6 +11,15 @@ EMPLOYEE_ID_FULL_RE = re.compile(r"E\d{3,6}", re.ASCII)
 VALID_TICKET_CATEGORIES = frozenset({"HR", "IT"})
 VALID_TICKET_PRIORITIES = frozenset({"P1", "P2", "P3"})
 
+IntentCategory = Literal[
+    "employee_data",
+    "hr_policy",
+    "it_support",
+    "ticket_management",
+    "conversation_followup",
+    "out_of_domain",
+]
+
 
 def normalize_and_validate_employee_id(value: Any) -> str:
     """Strictly validate and normalize an employee ID (e.g., E102)."""
@@ -137,15 +146,23 @@ class ChatRequest(BaseModel):
         description="Authenticated employee ID making the request (e.g., E102).",
     )
     include_audio: bool = Field(default=False, description="Whether to synthesize TTS audio.")
+    history: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional recent conversation turns for follow-up context.",
+    )
 
 
 class ChatResponse(BaseModel):
     """Structured response payload returned by /chat and /voice."""
 
     answer: str
+    intent: str | None = None
     route: Literal[
         "greeting",
+        "conversation_followup",
         "rag",
+        "it_support",
         "employee_db",
         "ticket",
         "blocked",

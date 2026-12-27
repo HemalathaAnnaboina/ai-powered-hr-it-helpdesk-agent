@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 
 import httpx
@@ -60,6 +61,8 @@ def _render_assistant_message(msg: dict) -> None:
         st.markdown(msg["content"])
 
     meta_parts = [f"Route: `{route}`"]
+    if msg.get("intent"):
+        meta_parts.append(f"Intent: `{msg['intent']}`")
     if msg.get("tool_used"):
         meta_parts.append(f"MCP Tool: `{msg['tool_used']}`")
     if msg.get("db_backend"):
@@ -151,7 +154,20 @@ with st.sidebar:
                     filename = getattr(audio_source, "name", "voice.wav") or "voice.wav"
                     mime_type = getattr(audio_source, "type", None) or "audio/wav"
                     files = {"audio": (filename, raw_bytes, mime_type)}
-                    data = {"employee_id": employee_id, "include_audio": "true"}
+                    recent_history = [
+                        {
+                            "role": m["role"],
+                            "content": m["content"],
+                            "route": m.get("route"),
+                            "intent": m.get("intent"),
+                        }
+                        for m in st.session_state.messages[-6:]
+                    ]
+                    data = {
+                        "employee_id": employee_id,
+                        "include_audio": "true",
+                        "history": json.dumps(recent_history),
+                    }
                     resp = httpx.post(f"{BACKEND_URL}/voice", files=files, data=data, timeout=90.0)
                     if resp.status_code == 200:
                         payload = resp.json()
@@ -165,6 +181,7 @@ with st.sidebar:
                             {
                                 "role": "assistant",
                                 "content": payload["answer"],
+                                "intent": payload.get("intent"),
                                 "route": payload["route"],
                                 "citations": payload.get("citations", []),
                                 "security": payload.get("security", {}),
@@ -278,6 +295,15 @@ for message in st.session_state.messages:
 
 # Text chat input
 if prompt := st.chat_input("Ask an HR policy, IT support, or personal leave balance question..."):
+    prior_history = [
+        {
+            "role": m["role"],
+            "content": m["content"],
+            "route": m.get("route"),
+            "intent": m.get("intent"),
+        }
+        for m in st.session_state.messages[-6:]
+    ]
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
@@ -291,6 +317,7 @@ if prompt := st.chat_input("Ask an HR policy, IT support, or personal leave bala
                         "question": prompt,
                         "employee_id": employee_id or None,
                         "include_audio": include_audio_for_text,
+                        "history": prior_history,
                     },
                     timeout=60.0,
                 )
@@ -299,6 +326,7 @@ if prompt := st.chat_input("Ask an HR policy, IT support, or personal leave bala
                     msg_obj = {
                         "role": "assistant",
                         "content": payload["answer"],
+                        "intent": payload.get("intent"),
                         "route": payload["route"],
                         "citations": payload.get("citations", []),
                         "security": payload.get("security", {}),

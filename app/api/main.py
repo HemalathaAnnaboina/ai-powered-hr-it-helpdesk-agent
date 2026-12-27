@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 from contextlib import asynccontextmanager
 
@@ -75,7 +76,11 @@ def health() -> HealthResponse:
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
     """Process a text helpdesk query through guardrails and LangGraph."""
-    response = run_helpdesk_agent(question=request.question, employee_id=request.employee_id)
+    response = run_helpdesk_agent(
+        question=request.question,
+        employee_id=request.employee_id,
+        history=request.history,
+    )
     if request.include_audio:
         audio_bytes, mime_type, _ = synthesize_speech(response.answer)
         if audio_bytes and mime_type:
@@ -89,6 +94,7 @@ async def voice(
     audio: UploadFile = File(...),
     employee_id: str | None = Form(default=None),
     include_audio: bool = Form(default=True),
+    history: str | None = Form(default=None),
 ) -> ChatResponse:
     """Transcribe voice input with Whisper, run identical agent/guardrails, and return TTS audio."""
     audio_bytes = await audio.read()
@@ -100,7 +106,20 @@ async def voice(
     if not transcript:
         raise HTTPException(status_code=400, detail="No speech could be transcribed from the audio.")
 
-    response = run_helpdesk_agent(question=transcript, employee_id=employee_id)
+    parsed_history: list[dict] = []
+    if history:
+        try:
+            raw_hist = json.loads(history)
+            if isinstance(raw_hist, list):
+                parsed_history = [item for item in raw_hist if isinstance(item, dict)][-20:]
+        except json.JSONDecodeError:
+            parsed_history = []
+
+    response = run_helpdesk_agent(
+        question=transcript,
+        employee_id=employee_id,
+        history=parsed_history,
+    )
     response.transcript = transcript
 
     if include_audio:

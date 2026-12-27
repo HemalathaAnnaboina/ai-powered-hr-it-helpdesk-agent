@@ -92,7 +92,7 @@ flowchart TD
 | **Text-to-Speech** | `pyttsx3` (SAPI5 / `espeak-ng`) + Windows `System.Speech` + `gTTS` | Spoken audio responses returned as base64 WAV/MP3 |
 | **Frontend** | Streamlit (`st.audio_input`, chat UI) | Interactive helpdesk web interface with DB status banner & ticket history |
 | **Containers** | Docker & Docker Compose | Multi-container stack (`postgres`, `backend`, `frontend`) |
-| **Testing** | `pytest` + evaluation runner | 66 automated unit/integration/security tests + 12-question evaluation suite |
+| **Testing** | `pytest` + evaluation runner | 103 automated unit/integration/routing/security tests + 12-question evaluation suite |
 
 ---
 
@@ -114,8 +114,9 @@ flowchart TD
 │   ├── schemas.py                    # API, Agent, and strict MCP input validation models
 │   ├── agent/
 │   │   ├── __init__.py
+│   │   ├── intent.py                 # 6-category hybrid rule + LLM intent classifier
 │   │   ├── state.py                  # LangGraph AgentState definition
-│   │   ├── nodes.py                  # Guardrail, Router, RAG, DB, Ticket, Redaction nodes
+│   │   ├── nodes.py                  # Guardrail, Router, Follow-up, IT Support, RAG, DB, Ticket nodes
 │   │   └── graph.py                  # Compiled LangGraph StateGraph
 │   ├── api/
 │   │   ├── __init__.py
@@ -159,6 +160,7 @@ flowchart TD
 └── tests/
     ├── __init__.py
     ├── test_guardrails.py
+    ├── test_intent_and_routing.py    # 6-intent, follow-up, Telugish/Telugu, IT support & missing-field tests
     ├── test_rag.py
     ├── test_mcp_and_auth.py
     ├── test_voice.py
@@ -277,7 +279,7 @@ Services started:
 
 ### Running Automated Tests
 ```bash
-# Full unit, integration, guardrail, RAG, MCP, and voice test suite (66 tests)
+# Full unit, integration, guardrail, intent routing, RAG, MCP, and voice test suite (103 tests)
 .venv\Scripts\python.exe -m pytest -v
 
 # 12-question evaluation suite + Voice E2E test
@@ -303,7 +305,7 @@ Services started:
 
 The following results were captured by executing `python -m tests.run_eval_suite` against the live FastAPI + LangGraph + ChromaDB (`sentence-transformers/all-MiniLM-L6-v2`, 26 indexed chunks) + MCP server + live **PostgreSQL** (`db_backend: "postgresql"`, `db_error: null`) + `faster-whisper` (`tiny`) + `pyttsx3` pipeline (with `GEMINI_API_KEY` unset -> `local-extractive-fallback`).
 
-**Summary:** **12/12 text evaluation questions passed**, **66/66 pytest tests passed**, and **Voice E2E test passed**.
+**Summary:** **12/12 text evaluation questions passed**, **103/103 pytest tests passed**, and **Voice E2E test passed**.
 
 | # | Category | Employee ID | User Question | Expected Behavior | Actual Agent Response (Verbatim Key Excerpts) | Route / Backend / Security | Status |
 | :-: | :--- | :---: | :--- | :--- | :--- | :--- | :---: |
@@ -341,11 +343,12 @@ Security is enforced uniformly across both **text (`/chat`)** and **voice (`/voi
    - `validate_tool_output()` checks every MCP payload for tracebacks, forbidden fields (`password_hash`, `ssn`, `salary`), and cross-employee `employee_id` mismatches.
    - `redact_pii()` masks emails (except public `security@acmetech.example`), phone numbers, SSNs, credit cards, API keys, and DB URIs with `[REDACTED_*]` tokens.
 
-### Observed Security & Automated Test Results (`pytest -v` — 66/66 Passed)
+### Observed Security & Automated Test Results (`pytest -v` — 103/103 Passed)
 - `tests/test_guardrails.py` (**8/8 passed**): prompt injection, roleplay jailbreak, SQLi, out-of-domain filtering (`Write a poem`, recipes/weather), greeting & plural leave query allowances, PII redaction, and tool output cross-employee leak prevention.
-- `tests/test_mcp_and_auth.py` (**46/46 passed**): SQL read-only guard, SQLite `PRAGMA query_only` write rejection, PostgreSQL connection fallback vs. SQL execution error propagation, greeting & `employee_db` routing (`My remaining leaves`, `How many leaves do I have remaining this year?`, `My leave balance for E102`), cross-employee rejection across all 4 employee tools + `create_ticket`, SQLi/oversized/unexpected-field MCP rejection, PII & credential/traceback leak prevention, corrupted ticket JSON safety, and `/health`, `/tickets`, `/policies/reindex` API tests.
+- `tests/test_intent_and_routing.py` (**36/36 passed**): 6-category intent classification (`employee_data`, `hr_policy`, `it_support`, `ticket_management`, `conversation_followup`, `out_of_domain`), Bug A phrasing/Telugish/Telugu leave routing without RAG, Bug B short follow-ups (`huu`, `okay`, `thanks`, `tell me more`) with and without history, missing-field transparency (`casual` leaves, `attendance`, null leave payload), MCP connection failure handling, and IT support workflow.
+- `tests/test_mcp_and_auth.py` (**46/46 passed**): SQL read-only guard, SQLite `PRAGMA query_only` write rejection, PostgreSQL connection fallback vs. SQL execution error propagation, greeting & `employee_db` routing, cross-employee rejection across all 4 employee tools + `create_ticket`, SQLi/oversized/unexpected-field MCP rejection, PII & credential/traceback leak prevention, corrupted ticket JSON safety, and `/health`, `/tickets`, `/policies/reindex` API tests.
 - `tests/test_rag.py` (**8/8 passed**): domain citation accuracy, unanswerable/ambiguous/high-threshold abstention, empty/duplicate document handling, ChromaDB persistence & re-indexing, and indirect prompt injection neutralization inside policy documents.
-- `tests/test_voice.py` (**4/4 passed**): Whisper + `/voice` end-to-end RAG roundtrip, spoken prompt-injection blocking via `/voice`, empty/corrupted audio HTTP `400` handling, and TTS synthesis.
+- `tests/test_voice.py` (**5/5 passed**): Whisper + `/voice` end-to-end RAG roundtrip, voice/text leave routing consistency (`"How many leaves do you have in this year?"` -> `employee_db` / `get_leave_balance`), spoken prompt-injection blocking via `/voice`, empty/corrupted audio HTTP `400` handling, and TTS synthesis.
 
 ---
 

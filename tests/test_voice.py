@@ -84,6 +84,47 @@ def test_voice_rejects_empty_and_corrupted_audio():
     assert "speech-to-text failed" in corrupt_resp.json()["detail"].lower()
 
 
+def test_voice_and_text_leave_routing_consistency(monkeypatch):
+    """Ensure Whisper-transcribed leave queries route identically to typed queries and return verified MCP data."""
+    transcribed_query = "How many leaves do you have in this year?"
+    monkeypatch.setattr(
+        api_main,
+        "transcribe_audio_bytes",
+        lambda _bytes: {
+            "success": True,
+            "text": transcribed_query,
+            "language": "en",
+            "error": "",
+        },
+    )
+
+    client = TestClient(app)
+    text_resp = client.post(
+        "/chat",
+        json={"question": "How many leaves do I have this year?", "employee_id": "E102"},
+    )
+    voice_resp = client.post(
+        "/voice",
+        files={"audio": ("leave_query.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
+        data={"employee_id": "E102", "include_audio": "false"},
+    )
+
+    assert text_resp.status_code == 200
+    assert voice_resp.status_code == 200
+
+    text_body = text_resp.json()
+    voice_body = voice_resp.json()
+
+    assert text_body["intent"] == voice_body["intent"] == "employee_data"
+    assert text_body["route"] == voice_body["route"] == "employee_db"
+    assert text_body["tool_used"] == voice_body["tool_used"] == "get_leave_balance"
+    assert voice_body["transcript"] == transcribed_query
+    assert "25" in voice_body["answer"]
+    assert "13" in voice_body["answer"]
+    assert "12" in voice_body["answer"]
+    assert "9" in voice_body["answer"]
+
+
 def test_tts_synthesis_behavior():
     audio_bytes, mime, provider = synthesize_speech("Annual leave is 20 days per year.")
     if provider != "unavailable":

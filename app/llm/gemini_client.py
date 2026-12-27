@@ -114,9 +114,21 @@ class HelpdeskLLM:
     @staticmethod
     def _local_rag_synthesis(question: str, citations: list[Citation]) -> str:
         """Synthesize a clean grounded answer directly from sanitized retrieved policy excerpts."""
+        synonym_map = {
+            "maternity": "parental",
+            "paternity": "parental",
+            "wfh": "remote",
+        }
+
         def _norm_tokens(text: str) -> set[str]:
             raw = re.findall(r"[a-z0-9]{3,}", text.lower())
-            return {t[:-1] if len(t) > 4 and t.endswith("s") else t for t in raw}
+            out: set[str] = set()
+            for t in raw:
+                stem = t[:-1] if len(t) > 4 and t.endswith("s") else t
+                out.add(stem)
+                if stem in synonym_map:
+                    out.add(synonym_map[stem])
+            return out
 
         q_tokens = _norm_tokens(" ".join(extract_query_keywords(question)))
         top = citations[0]
@@ -169,8 +181,10 @@ class HelpdeskLLM:
             prompt = (
                 "You are an enterprise HR and IT Helpdesk assistant.\n"
                 "Answer the user's question accurately using ONLY the verified employee database record below.\n"
-                "Do not expose email addresses, phone numbers, or unrelated private data unless directly needed; "
-                "when reporting leave balances, always list annual leave and sick leave balances separately.\n\n"
+                "Rules:\n"
+                "1. Never expose email addresses, phone numbers, or unrelated private data.\n"
+                "2. Never fabricate missing fields (e.g., if casual leave or daily attendance logs are not in the payload, state transparently that those fields are unavailable in the database).\n"
+                "3. When reporting leave balances, report allocated, used, and remaining annual leaves, and list sick leave balance separately.\n\n"
                 f"Verified Database Payload:\n{json.dumps(db_payload, indent=2, default=str)}\n\n"
                 f"User Question: {question}\n"
             )
@@ -189,20 +203,10 @@ class HelpdeskLLM:
 
     @staticmethod
     def _local_db_synthesis(question: str, payload: dict[str, Any]) -> str:
-        """Deterministically format verified database fields into clear English."""
+        """Deterministically format verified database fields into clear English without fabricating missing fields."""
         q_lower = question.lower()
         emp_id = payload.get("employee_id", "Unknown")
         name = payload.get("full_name", "Employee")
-
-        if "annual_leave_remaining" in payload and any(
-            kw in q_lower for kw in ("leave", "leaves", "vacation", "pto", "sick", "days")
-        ):
-            return (
-                f"Leave balance for **{emp_id} ({name})**:\n"
-                f"- **Annual Leave:** **{payload['annual_leave_remaining']} days** remaining "
-                f"(out of {payload['annual_leave_total']} total, {payload['annual_leave_used']} used)\n"
-                f"- **Sick Leave:** **{payload['sick_leave_remaining']} days** remaining"
-            )
 
         if "assets" in payload:
             assets = payload["assets"]
@@ -225,14 +229,96 @@ class HelpdeskLLM:
             ]
             return f"Helpdesk tickets for **{emp_id}**:\n" + "\n".join(lines)
 
+        is_leave_q = bool(
+            re.search(
+                r"(?:\b(?:leave|leaves|vacation|pto|sick|casual|selavu|selavulu)\b|లీవ్|లీవ్స్|సెలవు|సెలవులు)",
+                q_lower,
+            )
+        )
+        if is_leave_q:
+            ann_total = payload.get("annual_leave_total")
+            ann_used = payload.get("annual_leave_used")
+            ann_rem = payload.get("annual_leave_remaining")
+            sick_rem = payload.get("sick_leave_remaining")
+
+            if ann_total is None and ann_used is None and ann_rem is None and sick_rem is None:
+                return (
+                    f"Leave balance fields are currently unavailable in the employee database for **{emp_id} ({name})**."
+                )
+
+            lines: list[str] = []
+            if "casual" in q_lower and payload.get("casual_leave_remaining") is None:
+                lines.append(
+                    f"Casual leave balance is not tracked separately in the employee database for **{emp_id} ({name})**."
+                )
+
+            if ann_total is not None and ann_used is not None and ann_rem is not None:
+                lines.append(
+                    f"- **Annual Leave:** **{ann_total}** allocated this year, **{ann_used}** used, and **{ann_rem}** remaining."
+                )
+            elif ann_rem is not None:
+                lines.append(f"- **Annual Leave:** **{ann_rem}** days remaining.")
+            else:
+                lines.append("- **Annual Leave:** Information unavailable in the database.")
+
+            if sick_rem is not None:
+                lines.append(f"- **Sick Leave:** **{sick_rem}** days remaining.")
+            else:
+                lines.append("- **Sick Leave:** Information unavailable in the database.")
+
+            header = (
+                f"Leave balance for **{emp_id} ({name})** (current year):"
+                if not ("casual" in q_lower and payload.get("casual_leave_remaining") is None)
+                else "Available leave records:"
+            )
+            return f"{header}\n" + "\n".join(lines)
+
+        if "attendance" in q_lower:
+            wfh_days = payload.get("wfh_days_used_this_week")
+            ann_used = payload.get("annual_leave_used")
+            ann_rem = payload.get("annual_leave_remaining")
+            wfh_note = (
+                f"- **WFH Days Used This Week:** **{wfh_days}**\n"
+                if wfh_days is not None
+                else ""
+            )
+            leave_note = (
+                f"- **Annual Leave Used / Remaining:** **{ann_used}** used / **{ann_rem}** remaining\n"
+                if ann_used is not None and ann_rem is not None
+                else ""
+            )
+            return (
+                f"Daily attendance clock-in/clock-out logs are not stored in the employee database for **{emp_id} ({name})**. "
+                "Here are the related work and leave fields on record:\n"
+                f"{wfh_note}{leave_note}"
+                f"- **Work Location:** {payload.get('work_location', 'Unavailable')} ({payload.get('employment_type', 'Unavailable')})"
+            )
+
+        if any(k in q_lower for k in ("employee id", "my id")):
+            return (
+                f"Your authenticated Employee ID is **{emp_id}** ({name}, **{payload.get('department', 'Unavailable')}**)."
+            )
+
+        if "department" in q_lower:
+            return (
+                f"Employee **{emp_id} ({name})** belongs to the **{payload.get('department', 'Unavailable')}** department "
+                f"(Role: **{payload.get('role_title', 'Unavailable')}**, Manager: {payload.get('manager_name', 'Unavailable')})."
+            )
+
         # General employee profile summary (excluding sensitive contact PII)
+        ann_rem = payload.get("annual_leave_remaining")
+        sick_rem = payload.get("sick_leave_remaining")
+        leave_summary = (
+            f"Remaining leave: **{ann_rem}** annual days and **{sick_rem}** sick days"
+            if ann_rem is not None and sick_rem is not None
+            else "Leave balances: unavailable in database"
+        )
         return (
-            f"Employee **{emp_id} ({name})** is in the **{payload.get('department')}** department "
-            f"as **{payload.get('role_title')}** (Manager: {payload.get('manager_name')}, "
-            f"Location: {payload.get('work_location')}). "
-            f"Remaining leave: **{payload.get('annual_leave_remaining')}** annual days and "
-            f"**{payload.get('sick_leave_remaining')}** sick days; WFH days used this week: "
-            f"**{payload.get('wfh_days_used_this_week')}**."
+            f"Employee **{emp_id} ({name})** is in the **{payload.get('department', 'Unavailable')}** department "
+            f"as **{payload.get('role_title', 'Unavailable')}** (Manager: {payload.get('manager_name', 'Unavailable')}, "
+            f"Location: {payload.get('work_location', 'Unavailable')}). "
+            f"{leave_summary}; WFH days used this week: "
+            f"**{payload.get('wfh_days_used_this_week', 'Unavailable')}**."
         )
 
 

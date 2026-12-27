@@ -12,10 +12,14 @@ class AgentState(TypedDict, total=False):
 
     question: str
     employee_id: str | None
+    history: list[dict[str, Any]]
     mentioned_employee_id: str | None
+    intent: str | None
     route: Literal[
         "greeting",
+        "conversation_followup",
         "rag",
+        "it_support",
         "employee_db",
         "ticket",
         "blocked",

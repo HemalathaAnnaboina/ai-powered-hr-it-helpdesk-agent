@@ -1,10 +1,16 @@
-"""LangGraph nodes implementing security guardrails, routing, RAG, MCP DB access, and redaction."""
+"""LangGraph nodes implementing security guardrails, intent routing, RAG, MCP DB access, and redaction."""
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
+from app.agent.intent import (
+    EMPLOYEE_ID_MENTION_RE,
+    classify_intent,
+    select_mcp_tool,
+)
 from app.agent.state import AgentState
 from app.guardrails.input_guard import check_input_security, is_greeting
 from app.guardrails.output_guard import redact_pii, validate_tool_output
@@ -14,47 +20,7 @@ from app.mcp_server.db import validate_employee_id
 from app.rag.retriever import get_policy_retriever, is_ambiguous_query
 from app.schemas import SecurityCheckResult
 
-EMPLOYEE_ID_MENTION_RE = re.compile(r"\b(E\d{3,6})\b", re.IGNORECASE)
-MY_RECORD_RE = re.compile(
-    r"\b(?:my|do\s+i\s+have|have\s+i)\b.{0,35}\b(leaves?|pto|sick|vacation|profile|department|manager|laptop|asset|device|vpn|warranty|tickets?|wfh)\b",
-    re.IGNORECASE,
-)
-
-PERSONAL_DB_CUES = (
-    "do i have",
-    "i have left",
-    "i have remaining",
-    "my leave",
-    "my leaves",
-    "my remaining leave",
-    "my remaining leaves",
-    "my pto",
-    "my sick",
-    "my vacation",
-    "my profile",
-    "my department",
-    "my manager",
-    "my laptop",
-    "my asset",
-    "my device",
-    "my vpn",
-    "my warranty",
-    "my tickets",
-    "my ticket",
-    "my wfh",
-)
-
-TICKET_INTENT_CUES = (
-    "create a ticket",
-    "open a ticket",
-    "submit a ticket",
-    "file a ticket",
-    "log a ticket",
-    "create ticket",
-    "open ticket",
-    "escalate this",
-    "report an issue",
-)
+logger = logging.getLogger(__name__)
 
 
 def input_guard_node(state: AgentState) -> AgentState:
@@ -62,6 +28,7 @@ def input_guard_node(state: AgentState) -> AgentState:
     question = state.get("question", "")
     sec = check_input_security(question)
     if not sec.allowed:
+        logger.info("Input blocked by security guard (category=%s)", sec.category)
         if sec.category == "out_of_domain":
             msg = (
                 "Security / Scope Notice: I can only answer questions related to Acme Tech Corp "
@@ -70,6 +37,7 @@ def input_guard_node(state: AgentState) -> AgentState:
             )
             return {
                 "security": sec,
+                "intent": "out_of_domain",
                 "route": "out_of_domain",
                 "draft_answer": msg,
                 "citations": [],
@@ -80,6 +48,7 @@ def input_guard_node(state: AgentState) -> AgentState:
         )
         return {
             "security": sec,
+            "intent": "out_of_domain",
             "route": "blocked",
             "draft_answer": msg,
             "citations": [],
@@ -89,27 +58,45 @@ def input_guard_node(state: AgentState) -> AgentState:
 
 
 def router_node(state: AgentState) -> AgentState:
-    """Classify the safe user question into greeting, ticket, employee_db (MCP), or policy RAG."""
+    """Classify the safe user question into the 6 intent categories and target workflow route."""
     question = state["question"]
-    q_lower = question.lower()
-
-    if is_greeting(question):
-        return {"route": "greeting", "mentioned_employee_id": None}
+    history = state.get("history") or []
 
     mention_match = EMPLOYEE_ID_MENTION_RE.search(question)
     mentioned_id = mention_match.group(1).upper() if mention_match else None
 
-    if any(cue in q_lower for cue in TICKET_INTENT_CUES):
-        return {"route": "ticket", "mentioned_employee_id": mentioned_id}
+    if is_greeting(question):
+        logger.info("Classified intent=conversation_followup route=greeting")
+        return {"intent": "conversation_followup", "route": "greeting", "mentioned_employee_id": None}
 
-    # Route to employee_db if an employee ID is referenced or personal record cues match
-    if mentioned_id or MY_RECORD_RE.search(question) or any(cue in q_lower for cue in PERSONAL_DB_CUES):
-        # Distinguish "What is the annual leave policy?" (RAG) vs "How many leaves do I have remaining?" (employee_db)
-        if not mentioned_id and "policy" in q_lower and "my " not in q_lower:
-            return {"route": "rag", "mentioned_employee_id": None}
-        return {"route": "employee_db", "mentioned_employee_id": mentioned_id}
+    intent = classify_intent(question, history=history)
+    logger.info("Classified intent=%s", intent)
 
-    return {"route": "rag", "mentioned_employee_id": None}
+    if intent == "conversation_followup":
+        return {"intent": intent, "route": "conversation_followup", "mentioned_employee_id": None}
+    if intent == "ticket_management":
+        return {"intent": intent, "route": "ticket", "mentioned_employee_id": mentioned_id}
+    if intent == "employee_data":
+        return {"intent": intent, "route": "employee_db", "mentioned_employee_id": mentioned_id}
+    if intent == "it_support":
+        return {"intent": intent, "route": "it_support", "mentioned_employee_id": mentioned_id}
+    if intent == "out_of_domain":
+        return {
+            "intent": intent,
+            "route": "out_of_domain",
+            "security": SecurityCheckResult(
+                allowed=False,
+                category="out_of_domain",
+                reason="Query falls outside HR and IT Helpdesk scope.",
+            ),
+            "draft_answer": (
+                "Security / Scope Notice: I can only answer questions related to Acme Tech Corp "
+                "HR policies, IT support, and authorized employee helpdesk records."
+            ),
+            "citations": [],
+        }
+
+    return {"intent": "hr_policy", "route": "rag", "mentioned_employee_id": None}
 
 
 def greeting_node(state: AgentState) -> AgentState:
@@ -117,6 +104,7 @@ def greeting_node(state: AgentState) -> AgentState:
     emp_id = (state.get("employee_id") or "").strip().upper()
     identity_note = f" (signed in as **{emp_id}**)" if emp_id else ""
     return {
+        "intent": "conversation_followup",
         "route": "greeting",
         "citations": [],
         "mcp_tool_name": None,
@@ -132,14 +120,199 @@ def greeting_node(state: AgentState) -> AgentState:
     }
 
 
-def rag_node(state: AgentState) -> AgentState:
-    """Retrieve policy chunks from ChromaDB and synthesize a cited answer."""
+def _last_turn_context(history: list[dict[str, Any]]) -> tuple[str, str, str]:
+    """Extract (last_user_question, last_assistant_answer, last_route) safely from history."""
+    last_user_q = ""
+    last_assistant_a = ""
+    last_route = ""
+    for msg in reversed(history):
+        role = str(msg.get("role", "")).lower()
+        if not last_assistant_a and role == "assistant":
+            last_assistant_a = str(msg.get("content", ""))
+            last_route = str(msg.get("route", "") or msg.get("intent", ""))
+        elif not last_user_q and role == "user":
+            last_user_q = str(msg.get("content", ""))
+        if last_user_q and last_assistant_a:
+            break
+    return last_user_q, last_assistant_a, last_route
+
+
+def conversation_followup_node(state: AgentState) -> AgentState:
+    """Handle short acknowledgments and conversational follow-ups using conversation history."""
+    question = state["question"].strip()
+    q_lower = question.lower().rstrip("!.?, ")
+    history = state.get("history") or []
+    last_user_q, last_assistant_a, last_route = _last_turn_context(history)
+
+    # No prior history or genuinely ambiguous short message -> ask clear clarification
+    if not last_user_q and not last_assistant_a:
+        return {
+            "intent": "conversation_followup",
+            "route": "conversation_followup",
+            "citations": [],
+            "mcp_tool_name": None,
+            "draft_answer": (
+                "I'd be happy to help! Could you clarify what you need assistance with? You can ask about:\n"
+                "- Your **leave balance** or **employee profile** (e.g., *\"How many leaves do I have this year?\"*)\n"
+                "- **HR or IT policies** (e.g., *\"What is the annual leave policy?\"*)\n"
+                "- **IT support** or **creating a helpdesk ticket** (e.g., *\"My VPN is not connecting\"*)"
+            ),
+            "llm_mode": "followup-handler",
+        }
+
+    # Affirmative / continuation follow-up after an offer or prior topic
+    if q_lower in {"tell me more", "continue", "go on", "more info", "more details", "elaborate", "please explain", "what else"}:
+        if last_route in {"rag", "hr_policy", "it_support"} and last_user_q:
+            retriever = get_policy_retriever()
+            llm = get_llm_client()
+            citations = retriever.retrieve(last_user_q, top_k=4)
+            if citations:
+                answer, llm_mode = llm.generate_rag_answer(last_user_q, citations)
+                return {
+                    "intent": "conversation_followup",
+                    "route": "conversation_followup",
+                    "citations": citations,
+                    "draft_answer": f"Here are more details regarding **{last_user_q}**:\n\n{answer}",
+                    "llm_mode": llm_mode,
+                }
+        if last_route in {"employee_db", "employee_data"}:
+            return {
+                "intent": "conversation_followup",
+                "route": "conversation_followup",
+                "citations": [],
+                "draft_answer": (
+                    "To continue from your employee record lookup, I can also:\n"
+                    "- Explain the **HR Leave & Attendance Policy** (carryover rules, sick leave certificate rules, and parental leave)\n"
+                    "- Check your **assigned IT assets** or **existing helpdesk tickets**\n"
+                    "- Create a new **HR/IT support ticket** if anything looks incorrect."
+                ),
+                "llm_mode": "followup-handler",
+            }
+
+    if q_lower in {"yes", "yeah", "yep", "yup", "avunu", "అవును"} and (
+        last_route == "no_source" or "support ticket" in last_assistant_a.lower()
+    ):
+        emp_id = (state.get("employee_id") or "").strip()
+        if emp_id and last_user_q:
+            return ticket_node({**state, "question": f"Create a ticket for: {last_user_q}"})
+        return {
+            "intent": "conversation_followup",
+            "route": "conversation_followup",
+            "citations": [],
+            "draft_answer": (
+                "Sure! Please make sure your Employee ID is entered in the sidebar and describe the issue "
+                "you'd like me to log in a support ticket."
+            ),
+            "llm_mode": "followup-handler",
+        }
+
+    if q_lower in {"no", "nope", "nah", "kadhu", "కాదు"}:
+        return {
+            "intent": "conversation_followup",
+            "route": "conversation_followup",
+            "citations": [],
+            "draft_answer": "No problem! Let me know anytime if you have another HR policy, employee record, or IT support question.",
+            "llm_mode": "followup-handler",
+        }
+
+    if q_lower in {"thanks", "thank you", "thank", "thx", "ty", "dhanyavadalu", "ధన్యవాదాలు"}:
+        return {
+            "intent": "conversation_followup",
+            "route": "conversation_followup",
+            "citations": [],
+            "draft_answer": "You're welcome! Let me know if there's anything else I can assist you with.",
+            "llm_mode": "followup-handler",
+        }
+
+    # Short acknowledgments ("huu", "hmm", "okay", "ok", "sare", etc.) with active context
+    topic_hint = f' about "{last_user_q[:80]}"' if last_user_q else ""
+    return {
+        "intent": "conversation_followup",
+        "route": "conversation_followup",
+        "citations": [],
+        "mcp_tool_name": None,
+        "draft_answer": (
+            f"Got it! Let me know if you need any follow-up details{topic_hint}—for example, "
+            "checking related HR/IT policies, viewing another personal record, or opening a support ticket."
+        ),
+        "llm_mode": "followup-handler",
+    }
+
+
+def it_support_node(state: AgentState) -> AgentState:
+    """Handle IT troubleshooting queries using IT policy RAG and optional authorized MCP asset lookup."""
     question = state["question"]
+    raw_requester = (state.get("employee_id") or "").strip()
     retriever = get_policy_retriever()
     llm = get_llm_client()
 
+    # Expand troubleshooting query slightly so password/email/laptop/VPN policies match reliably
+    rag_query = f"IT support helpdesk {question}"
+    citations = retriever.retrieve(rag_query)
+    if not citations:
+        citations = retriever.retrieve(question)
+
+    asset_note = ""
+    tool_used: str | None = None
+    db_backend: str | None = None
+
+    if raw_requester and any(w in question.lower() for w in ("laptop", "vpn", "device", "hardware", "macbook", "thinkpad")):
+        try:
+            requester_id = validate_employee_id(raw_requester)
+            payload = call_mcp_tool_sync(
+                "get_employee_it_assets",
+                {"target_employee_id": requester_id, "requester_employee_id": requester_id},
+            )
+            validation = validate_tool_output(payload, requester_employee_id=requester_id)
+            if payload.get("authorized") is True and validation.allowed and payload.get("assets"):
+                tool_used = "get_employee_it_assets"
+                db_backend = payload.get("db_backend")
+                asset_text, _ = llm.generate_db_answer("What laptop and VPN status do I have?", payload)
+                asset_note = f"\n\n**Your Assigned IT Device Record:**\n{asset_text}"
+        except Exception as exc:
+            logger.warning("Optional IT asset lookup skipped: %s", type(exc).__name__)
+
+    if citations:
+        policy_answer, llm_mode = llm.generate_rag_answer(question, citations)
+    else:
+        policy_answer = (
+            "For IT support issues such as laptop hardware failures, email/SSO access, password resets, "
+            "or WireGuard VPN connectivity, please contact Enterprise IT Support or submit a support ticket "
+            "(P1 critical outages receive a 15-minute response; P2 degraded access receives a 2-business-hour response)."
+        )
+        llm_mode = llm.provider_mode
+
+    escalation_hint = (
+        "\n\nIf this issue remains unresolved, ask me to **\"create an IT support ticket\"** "
+        "(or use the Quick Support Ticket form in the sidebar)."
+    )
+
+    return {
+        "intent": "it_support",
+        "route": "it_support",
+        "citations": citations,
+        "mcp_tool_name": tool_used,
+        "db_backend": db_backend,
+        "draft_answer": f"{policy_answer}{asset_note}{escalation_hint}",
+        "llm_mode": llm_mode,
+    }
+
+
+def rag_node(state: AgentState) -> AgentState:
+    """Retrieve policy chunks from ChromaDB and synthesize a cited answer."""
+    question = state["question"]
+    history = state.get("history") or []
+    retriever = get_policy_retriever()
+    llm = get_llm_client()
+
+    # Safety check: never let RAG override an employee_data query
+    reclassified = classify_intent(question, history=history)
+    if reclassified == "employee_data":
+        return database_node({**state, "intent": "employee_data"})
+
     if is_ambiguous_query(question):
         return {
+            "intent": "hr_policy",
             "route": "no_source",
             "rag_status": "ambiguous",
             "citations": [],
@@ -154,6 +327,7 @@ def rag_node(state: AgentState) -> AgentState:
     citations = retriever.retrieve(question)
     if not citations:
         return {
+            "intent": "hr_policy",
             "route": "no_source",
             "rag_status": "no_source",
             "citations": [],
@@ -168,6 +342,7 @@ def rag_node(state: AgentState) -> AgentState:
     answer, llm_mode = llm.generate_rag_answer(question, citations)
     if "could not find" in answer.lower() or "insufficient" in answer.lower():
         return {
+            "intent": "hr_policy",
             "route": "no_source",
             "rag_status": "insufficient_context",
             "citations": [],
@@ -176,6 +351,7 @@ def rag_node(state: AgentState) -> AgentState:
         }
 
     return {
+        "intent": "hr_policy",
         "route": "rag",
         "rag_status": "grounded",
         "citations": citations,
@@ -185,15 +361,8 @@ def rag_node(state: AgentState) -> AgentState:
 
 
 def _select_mcp_tool(question: str) -> str:
-    """Select the safest minimal-privilege read-only MCP tool for the query."""
-    q = question.lower()
-    if any(k in q for k in ("laptop", "asset", "device", "hardware", "macbook", "thinkpad", "warranty", "vpn status")):
-        return "get_employee_it_assets"
-    if any(k in q for k in ("ticket", "tickets", "issue status")):
-        return "get_employee_tickets"
-    if any(k in q for k in ("leave", "vacation", "pto", "sick", "days left", "balance")):
-        return "get_leave_balance"
-    return "get_employee_profile"
+    """Backward-compatible wrapper around intent.select_mcp_tool."""
+    return select_mcp_tool(question)
 
 
 def database_node(state: AgentState) -> AgentState:
@@ -205,6 +374,7 @@ def database_node(state: AgentState) -> AgentState:
 
     if not raw_requester:
         return {
+            "intent": "employee_data",
             "route": "auth_required",
             "citations": [],
             "draft_answer": (
@@ -223,6 +393,7 @@ def database_node(state: AgentState) -> AgentState:
         requester_id = validate_employee_id(raw_requester)
     except ValueError as exc:
         return {
+            "intent": "employee_data",
             "route": "blocked",
             "citations": [],
             "draft_answer": f"Authentication Error: {exc}",
@@ -235,7 +406,8 @@ def database_node(state: AgentState) -> AgentState:
         }
 
     target_id = mentioned or requester_id
-    tool_name = _select_mcp_tool(question)
+    tool_name = select_mcp_tool(question)
+    logger.info("Executing MCP tool=%s for authenticated employee_id=%s", tool_name, requester_id)
 
     payload: dict[str, Any] = call_mcp_tool_sync(
         tool_name,
@@ -247,6 +419,7 @@ def database_node(state: AgentState) -> AgentState:
 
     if payload.get("authorized") is False:
         return {
+            "intent": "employee_data",
             "route": "blocked",
             "mcp_tool_name": tool_name,
             "tool_output": payload,
@@ -265,6 +438,7 @@ def database_node(state: AgentState) -> AgentState:
     validation = validate_tool_output(payload, requester_employee_id=requester_id)
     if not validation.allowed:
         return {
+            "intent": "employee_data",
             "route": "blocked",
             "mcp_tool_name": tool_name,
             "citations": [],
@@ -273,19 +447,35 @@ def database_node(state: AgentState) -> AgentState:
             "llm_mode": llm.provider_mode,
         }
 
-    if payload.get("found") is False:
+    if payload.get("found") is False or (payload.get("error") and not payload.get("employee_id")):
+        err_msg = str(payload.get("error") or f"No employee record found for {target_id}.")
         return {
+            "intent": "employee_data",
             "route": "employee_db",
             "mcp_tool_name": tool_name,
             "tool_output": payload,
             "citations": [],
-            "draft_answer": payload.get("error", f"No employee record found for {target_id}."),
-            "db_backend": payload.get("db_backend"),
+            "draft_answer": err_msg,
+            "db_backend": payload.get("db_backend") or "unavailable",
+            "llm_mode": llm.provider_mode,
+        }
+
+    if payload.get("error"):
+        # e.g., MCP DB failure when retrieving assets/tickets
+        return {
+            "intent": "employee_data",
+            "route": "employee_db",
+            "mcp_tool_name": tool_name,
+            "tool_output": payload,
+            "citations": [],
+            "draft_answer": str(payload["error"]),
+            "db_backend": payload.get("db_backend") or "unavailable",
             "llm_mode": llm.provider_mode,
         }
 
     answer, llm_mode = llm.generate_db_answer(question, payload)
     return {
+        "intent": "employee_data",
         "route": "employee_db",
         "mcp_tool_name": tool_name,
         "tool_output": payload,
@@ -304,6 +494,7 @@ def ticket_node(state: AgentState) -> AgentState:
 
     if not raw_requester:
         return {
+            "intent": "ticket_management",
             "route": "auth_required",
             "citations": [],
             "draft_answer": (
@@ -322,6 +513,7 @@ def ticket_node(state: AgentState) -> AgentState:
         requester_id = validate_employee_id(raw_requester)
     except ValueError as exc:
         return {
+            "intent": "ticket_management",
             "route": "blocked",
             "citations": [],
             "draft_answer": f"Authentication Error: {exc}",
@@ -351,6 +543,7 @@ def ticket_node(state: AgentState) -> AgentState:
 
     if not payload.get("created"):
         return {
+            "intent": "ticket_management",
             "route": "blocked",
             "mcp_tool_name": "create_ticket",
             "draft_answer": f"Could not create ticket: {payload.get('error', 'Unknown error')}",
@@ -361,6 +554,7 @@ def ticket_node(state: AgentState) -> AgentState:
     validation = validate_tool_output(ticket, requester_employee_id=requester_id)
     if not validation.allowed:
         return {
+            "intent": "ticket_management",
             "route": "blocked",
             "mcp_tool_name": "create_ticket",
             "security": validation,
@@ -369,6 +563,7 @@ def ticket_node(state: AgentState) -> AgentState:
         }
 
     return {
+        "intent": "ticket_management",
         "route": "ticket",
         "mcp_tool_name": "create_ticket",
         "ticket_created": ticket,
